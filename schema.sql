@@ -22,5 +22,11 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS login_attempts (
+  ip TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  locked_until INTEGER DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_address ON messages(address_id);
 CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at);
