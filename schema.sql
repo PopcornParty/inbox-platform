@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS addresses (
   full_address TEXT UNIQUE NOT NULL,
   password TEXT NOT NULL,
   token TEXT,
+  account_external_id TEXT,
   created_at INTEGER NOT NULL
 );
 
