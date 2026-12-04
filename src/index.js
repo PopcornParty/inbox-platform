@@ -300,8 +300,9 @@ export default {
         if (!addr) return json({ error: 'Not found' }, 404);
         // Only the user's manual Refresh action contacts the provider. No background polling.
         const forceRefresh = url.searchParams.get('refresh') === '1';
+        let refreshResult = null;
         if (forceRefresh) {
-          await syncMessages(env, addr);
+          refreshResult = await syncMessages(env, addr);
         }
         const search = (url.searchParams.get('q') || '').slice(0, 200);
         let query = 'SELECT id, from_addr, from_name, subject, received_at, is_read FROM messages WHERE address_id = ?';
