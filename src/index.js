@@ -1,25 +1,77 @@
 import PostalMime from 'postal-mime';
 
 const COOKIE_NAME = 'inbox_session';
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
+const SESSION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+function json(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...extraHeaders }
+  });
+}
+
+function getClientIp(request) {
+  return request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || 'unknown';
+}
 
 async function isAuthenticated(request, env) {
   const cookie = request.headers.get('Cookie') || '';
   const match = cookie.split('; ').find(c => c.startsWith(COOKIE_NAME + '='));
   if (!match) return false;
   const token = match.split('=')[1];
+  if (!token || token.length < 32) return false;
   const session = await env.DB.prepare('SELECT expires_at FROM sessions WHERE token = ?').bind(token).first();
-  if (!session || session.expires_at < Date.now()) return false;
+  if (!session || session.expires_at < Date.now()) {
+    if (session) await env.DB.prepare('DELETE FROM sessions WHERE token = ?').bind(token).run();
+    return false;
+  }
   return true;
+}
+
+async function checkRateLimit(env, ip) {
+  const row = await env.DB.prepare('SELECT attempts, locked_until FROM login_attempts WHERE ip = ?').bind(ip).first();
+  if (!row) return { allowed: true };
+  if (row.locked_until && row.locked_until > Date.now()) {
+    return { allowed: false, retryAfter: Math.ceil((row.locked_until - Date.now()) / 1000) };
+  }
+  if (row.attempts >= MAX_LOGIN_ATTEMPTS) {
+    const lockedUntil = Date.now() + LOCKOUT_MS;
+    await env.DB.prepare('UPDATE login_attempts SET locked_until = ? WHERE ip = ?').bind(lockedUntil, ip).run();
+    return { allowed: false, retryAfter: Math.ceil(LOCKOUT_MS / 1000) };
+  }
+  return { allowed: true, attempts: row.attempts };
+}
+
+async function recordFailedAttempt(env, ip) {
+  const row = await env.DB.prepare('SELECT attempts FROM login_attempts WHERE ip = ?').bind(ip).first();
+  const attempts = (row?.attempts || 0) + 1;
+  if (attempts >= MAX_LOGIN_ATTEMPTS) {
+    const lockedUntil = Date.now() + LOCKOUT_MS;
+    await env.DB.prepare(
+      'INSERT INTO login_attempts (ip, attempts, locked_until) VALUES (?, ?, ?) ON CONFLICT(ip) DO UPDATE SET attempts = ?, locked_until = ?'
+    ).bind(ip, attempts, lockedUntil, attempts, lockedUntil).run();
+  } else {
+    await env.DB.prepare(
+      'INSERT INTO login_attempts (ip, attempts, locked_until) VALUES (?, ?, 0) ON CONFLICT(ip) DO UPDATE SET attempts = ?, locked_until = 0'
+    ).bind(ip, attempts, attempts).run();
+  }
+}
+
+async function clearFailedAttempts(env, ip) {
+  await env.DB.prepare('DELETE FROM login_attempts WHERE ip = ?').bind(ip).run();
 }
 
 export default {
   async email(message, env, ctx) {
     try {
-      const to = message.to.toLowerCase();
+      const to = (message.to || '').toLowerCase();
       const domain = (env.DOMAIN || '').toLowerCase();
-      if (!to.endsWith('@' + domain)) return;
+      if (!domain || !to.endsWith('@' + domain)) return;
 
       const local = to.split('@')[0];
+      if (!local || local.length > 64) return;
 
       let addr = await env.DB.prepare('SELECT id FROM addresses WHERE local = ?').bind(local).first();
       if (!addr) {
@@ -31,11 +83,11 @@ export default {
 
       const parsed = await PostalMime.parse(message.raw);
 
-      const fromAddr = parsed.from?.address || message.from;
-      const fromName = parsed.from?.name || '';
-      const subject = parsed.subject || '(no subject)';
-      const text = parsed.text || '';
-      const html = parsed.html || '';
+      const fromAddr = (parsed.from?.address || message.from || '').slice(0, 320);
+      const fromName = (parsed.from?.name || '').slice(0, 200);
+      const subject = (parsed.subject || '(no subject)').slice(0, 500);
+      const text = (parsed.text || '').slice(0, 100000);
+      const html = (parsed.html || '').slice(0, 200000);
 
       await env.DB.prepare(
         `INSERT INTO messages (address_id, from_addr, from_name, subject, text_body, html_body, received_at, is_read)
@@ -54,108 +106,141 @@ export default {
       return env.ASSETS.fetch(request);
     }
 
-    if (path === '/api/config' && request.method === 'GET') {
-      return Response.json({ domain: env.DOMAIN });
-    }
+    try {
+      if (path === '/api/config' && request.method === 'GET') {
+        return json({ domain: env.DOMAIN || 'example.com' });
+      }
 
-    if (path === '/api/login' && request.method === 'POST') {
-      const body = await request.json().catch(() => ({}));
-      if (body.password === env.PASSWORD) {
-        const token = crypto.randomUUID();
-        const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
-        await env.DB.prepare('INSERT INTO sessions (token, expires_at) VALUES (?, ?)').bind(token, expiresAt).run();
-        const expires = new Date(expiresAt).toUTCString();
-        return new Response(JSON.stringify({ success: true }), {
-          headers: {
-            'Content-Type': 'application/json',
+      if (path === '/api/login' && request.method === 'POST') {
+        const ip = getClientIp(request);
+        const limit = await checkRateLimit(env, ip);
+        if (!limit.allowed) {
+          return json({ error: 'Too many attempts. Try again later.', retryAfter: limit.retryAfter }, 429);
+        }
+
+        const body = await request.json().catch(() => ({}));
+        const password = typeof body.password === 'string' ? body.password : '';
+        if (!password || password.length > 200) {
+          return json({ error: 'Invalid request' }, 400);
+        }
+
+        if (password === env.PASSWORD) {
+          await clearFailedAttempts(env, ip);
+          const token = crypto.randomUUID() + crypto.randomUUID().replace(/-/g, '');
+          const expiresAt = Date.now() + SESSION_MS;
+          await env.DB.prepare('INSERT INTO sessions (token, expires_at) VALUES (?, ?)').bind(token, expiresAt).run();
+          const expires = new Date(expiresAt).toUTCString();
+          return json({ success: true }, 200, {
             'Set-Cookie': `${COOKIE_NAME}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Expires=${expires}`
-          }
+          });
+        }
+
+        await recordFailedAttempt(env, ip);
+        return json({ error: 'Invalid password' }, 401);
+      }
+
+      if (path === '/api/logout' && request.method === 'POST') {
+        const cookie = request.headers.get('Cookie') || '';
+        const match = cookie.split('; ').find(c => c.startsWith(COOKIE_NAME + '='));
+        if (match) {
+          const token = match.split('=')[1];
+          await env.DB.prepare('DELETE FROM sessions WHERE token = ?').bind(token).run();
+        }
+        return json({ success: true }, 200, {
+          'Set-Cookie': `${COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`
         });
       }
-      return new Response(JSON.stringify({ error: 'Invalid password' }), { status: 401 });
-    }
 
-    if (path === '/api/logout' && request.method === 'POST') {
-      const cookie = request.headers.get('Cookie') || '';
-      const match = cookie.split('; ').find(c => c.startsWith(COOKIE_NAME + '='));
-      if (match) {
-        const token = match.split('=')[1];
-        await env.DB.prepare('DELETE FROM sessions WHERE token = ?').bind(token).run();
+      if (!(await isAuthenticated(request, env))) {
+        return json({ error: 'Unauthorized' }, 401);
       }
-      return new Response(JSON.stringify({ success: true }), {
-        headers: {
-          'Content-Type': 'application/json',
-          'Set-Cookie': `${COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`
+
+      if (Math.random() < 0.05) {
+        ctx.waitUntil(env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(Date.now()).run());
+      }
+
+      if (path === '/api/addresses' && request.method === 'GET') {
+        const { results } = await env.DB.prepare(
+          'SELECT id, local, created_at FROM addresses ORDER BY created_at DESC'
+        ).all();
+        return json(results);
+      }
+
+      if (path === '/api/addresses' && request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        let local = '';
+        if (body.random === true) {
+          local = crypto.randomUUID().slice(0, 8);
+        } else if (typeof body.local === 'string') {
+          local = body.local.toLowerCase().trim().replace(/[^a-z0-9._-]/g, '');
         }
-      });
-    }
-
-    if (!(await isAuthenticated(request, env))) {
-      return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
-    }
-
-    if (path === '/api/addresses' && request.method === 'GET') {
-      const { results } = await env.DB.prepare(
-        'SELECT id, local, created_at FROM addresses ORDER BY created_at DESC'
-      ).all();
-      return Response.json(results);
-    }
-
-    if (path === '/api/addresses' && request.method === 'POST') {
-      const body = await request.json().catch(() => ({}));
-      let local = (body.local || '').toLowerCase().trim();
-      if (body.random) {
-        local = crypto.randomUUID().slice(0, 8);
+        if (!local || local.length < 1 || local.length > 64) {
+          return json({ error: 'Invalid username' }, 400);
+        }
+        try {
+          const result = await env.DB.prepare(
+            'INSERT INTO addresses (local, created_at) VALUES (?, ?) RETURNING id, local, created_at'
+          ).bind(local, Date.now()).first();
+          return json(result);
+        } catch (e) {
+          return json({ error: 'Address already exists' }, 409);
+        }
       }
-      local = local.replace(/[^a-z0-9._-]/g, '');
-      if (!local || local.length < 1 || local.length > 64) {
-        return Response.json({ error: 'Invalid username' }, { status: 400 });
-      }
-      try {
-        const result = await env.DB.prepare(
-          'INSERT INTO addresses (local, created_at) VALUES (?, ?) RETURNING id, local, created_at'
-        ).bind(local, Date.now()).first();
-        return Response.json(result);
-      } catch (e) {
-        return Response.json({ error: 'Address already exists' }, { status: 409 });
-      }
-    }
 
-    if (path.startsWith('/api/addresses/') && request.method === 'DELETE') {
-      const id = path.split('/')[3];
-      await env.DB.prepare('DELETE FROM addresses WHERE id = ?').bind(id).run();
-      return Response.json({ success: true });
-    }
-
-    if (path.startsWith('/api/messages/') && request.method === 'GET') {
-      const addressId = path.split('/')[3];
-      const search = url.searchParams.get('q') || '';
-      let query = 'SELECT id, from_addr, from_name, subject, received_at, is_read FROM messages WHERE address_id = ?';
-      const binds = [addressId];
-      if (search) {
-        query += ' AND (subject LIKE ? OR from_addr LIKE ? OR text_body LIKE ?)';
-        binds.push(`%${search}%`, `%${search}%`, `%${search}%`);
+      if (path.startsWith('/api/addresses/') && request.method === 'DELETE') {
+        const id = parseInt(path.split('/')[3], 10);
+        if (!Number.isInteger(id) || id <= 0) return json({ error: 'Invalid ID' }, 400);
+        await env.DB.prepare('DELETE FROM messages WHERE address_id = ?').bind(id).run();
+        await env.DB.prepare('DELETE FROM addresses WHERE id = ?').bind(id).run();
+        return json({ success: true });
       }
-      query += ' ORDER BY received_at DESC LIMIT 100';
-      const { results } = await env.DB.prepare(query).bind(...binds).all();
-      return Response.json(results);
-    }
 
-    if (path.startsWith('/api/message/') && request.method === 'GET') {
-      const id = path.split('/')[3];
-      const msg = await env.DB.prepare('SELECT * FROM messages WHERE id = ?').bind(id).first();
-      if (msg) {
+      if (path.startsWith('/api/messages/') && request.method === 'GET') {
+        const addressId = parseInt(path.split('/')[3], 10);
+        if (!Number.isInteger(addressId) || addressId <= 0) return json({ error: 'Invalid ID' }, 400);
+        const search = (url.searchParams.get('q') || '').slice(0, 200);
+        let query = 'SELECT id, from_addr, from_name, subject, received_at, is_read FROM messages WHERE address_id = ?';
+        const binds = [addressId];
+        if (search) {
+          query += ' AND (subject LIKE ? OR from_addr LIKE ? OR text_body LIKE ?)';
+          const like = `%${search}%`;
+          binds.push(like, like, like);
+        }
+        query += ' ORDER BY received_at DESC LIMIT 100';
+        const { results } = await env.DB.prepare(query).bind(...binds).all();
+        return json(results);
+      }
+
+      if (path.startsWith('/api/message/') && request.method === 'GET') {
+        const id = parseInt(path.split('/')[3], 10);
+        if (!Number.isInteger(id) || id <= 0) return json({ error: 'Invalid ID' }, 400);
+        const msg = await env.DB.prepare('SELECT * FROM messages WHERE id = ?').bind(id).first();
+        if (!msg) return json({ error: 'Not found' }, 404);
         await env.DB.prepare('UPDATE messages SET is_read = 1 WHERE id = ?').bind(id).run();
+        return json(msg);
       }
-      return Response.json(msg || { error: 'Not found' });
-    }
 
-    if (path.startsWith('/api/message/') && request.method === 'DELETE') {
-      const id = path.split('/')[3];
-      await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(id).run();
-      return Response.json({ success: true });
-    }
+      if (path.startsWith('/api/message/') && request.method === 'DELETE') {
+        const id = parseInt(path.split('/')[3], 10);
+        if (!Number.isInteger(id) || id <= 0) return json({ error: 'Invalid ID' }, 400);
+        await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(id).run();
+        return json({ success: true });
+      }
 
-    return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+      if (path.startsWith('/api/message/') && path.endsWith('/read') && request.method === 'POST') {
+        const parts = path.split('/');
+        const id = parseInt(parts[3], 10);
+        if (!Number.isInteger(id) || id <= 0) return json({ error: 'Invalid ID' }, 400);
+        const body = await request.json().catch(() => ({}));
+        const isRead = body.is_read === true || body.is_read === 1 ? 1 : 0;
+        await env.DB.prepare('UPDATE messages SET is_read = ? WHERE id = ?').bind(isRead, id).run();
+        return json({ success: true, is_read: isRead });
+      }
+
+      return json({ error: 'Not found' }, 404);
+    } catch (err) {
+      console.error('API error:', err);
+      return json({ error: 'Internal error' }, 500);
+    }
   }
 };
