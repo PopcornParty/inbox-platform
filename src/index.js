@@ -151,7 +151,7 @@ async function syncMessages(env, addressRow) {
 
 async function syncAllAddresses(env) {
   const { results: addresses } = await env.DB.prepare(
-    'SELECT id, full_address, password, token, last_synced_at FROM addresses WHERE token IS NOT NULL OR password IS NOT NULL ORDER BY last_synced_at ASC NULLS FIRST LIMIT 50'
+    'SELECT id, full_address, password, token, last_synced_at FROM addresses WHERE token IS NOT NULL OR password IS NOT NULL ORDER BY last_synced_at ASC NULLS FIRST LIMIT 10'
   ).all();
 
   let successCount = 0;
@@ -286,8 +286,11 @@ export default {
         if (!Number.isInteger(addressId) || addressId <= 0) return json({ error: 'Invalid ID' }, 400);
         const addr = await env.DB.prepare('SELECT * FROM addresses WHERE id = ?').bind(addressId).first();
         if (!addr) return json({ error: 'Not found' }, 404);
-        // Sync new messages from provider
-        await syncMessages(env, addr);
+        // Avoid repeated provider reads while the user types in search.
+        const forceRefresh = url.searchParams.get('refresh') === '1';
+        if (forceRefresh || !addr.last_synced_at || Date.now() - addr.last_synced_at > 60 * 1000) {
+          await syncMessages(env, addr);
+        }
         const search = (url.searchParams.get('q') || '').slice(0, 200);
         let query = 'SELECT id, from_addr, from_name, subject, received_at, is_read FROM messages WHERE address_id = ?';
         const binds = [addressId];
