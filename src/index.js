@@ -78,7 +78,13 @@ async function createMailtmAccount(local, domain) {
   const password = crypto.randomUUID() + crypto.randomUUID();
   const createRes = await fetch(`${MAILTM_API}/accounts`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/ld+json',
+      Accept: 'application/ld+json, application/json',
+      'User-Agent': 'PopcornInbox/1.0 (mail.tm API client)',
+      Referer: 'https://mail.tm/',
+      Origin: 'https://mail.tm'
+    },
     body: JSON.stringify({ address, password })
   });
   if (!createRes.ok) {
