@@ -79,14 +79,14 @@ test('malformed or wrong-domain recipients are rejected', () => {
   assert.equal(parseRecipient(123, 'example.com'), null);
 });
 
+
 test('HTML email isolation blocks external resources and adds CSP', () => {
   const html = `<html><body>
     <img src="https://tracker.example/pixel.gif">
     <img src="//tracker.example/pixel2.gif">
     <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=">
-    <a href="https://evil.example">link</a>
-    <div style="background:url(https://evil.example/bg.png)">text</div>
-    <div style="background:url(//evil.example/bg2.png)">text2</div>
+    <a href="https://evil.example">link text</a>
+    <div style="background:url(https://evil.example/bg.png);color:blue">styled</div>
     <script>alert(1)</script>
     <p onclick="alert(1)">click</p>
     <iframe src="https://evil.example"></iframe>
@@ -101,13 +101,14 @@ test('HTML email isolation blocks external resources and adds CSP', () => {
   assert.doesNotMatch(out, /https:\/\/tracker\.example/);
   assert.doesNotMatch(out, /https:\/\/evil\.example/);
   assert.doesNotMatch(out, /\/\/tracker\.example/);
-  assert.doesNotMatch(out, /\/\/evil\.example/);
   assert.doesNotMatch(out, /<script/i);
   assert.doesNotMatch(out, /onclick/i);
   assert.doesNotMatch(out, /<iframe/i);
   assert.doesNotMatch(out, /<link/i);
   assert.match(out, /Hello readable text/);
+  assert.match(out, /link text/);
   assert.match(out, /data:image\/gif/);
+  assert.match(out, /styled/);
 });
 
 test('isolateEmailHtml prevents wrapper breakout', () => {
@@ -115,7 +116,6 @@ test('isolateEmailHtml prevents wrapper breakout', () => {
   const out = isolateEmailHtml(html);
   assert.doesNotMatch(out, /<script/i);
   assert.match(out, /still here/);
-  // Our closing tags should appear exactly once at the end.
   assert.equal((out.match(/<\/body>/gi) || []).length, 1);
   assert.equal((out.match(/<\/html>/gi) || []).length, 1);
 });
@@ -129,4 +129,90 @@ test('isolateEmailHtml handles empty input', () => {
 test('isolateEmailHtml handles non-string input', () => {
   const out = isolateEmailHtml(null);
   assert.match(out, /Content-Security-Policy/);
+});
+
+test('malformed HTML is sanitised without throwing', () => {
+  const html = '<p>open<div>nested<img src="https://x"><b>bold';
+  const out = isolateEmailHtml(html);
+  assert.match(out, /open/);
+  assert.match(out, /bold/);
+  assert.doesNotMatch(out, /https:\/\/x/);
+  assert.doesNotMatch(out, /<script/i);
+});
+
+test('encoded and unusual URLs are blocked', () => {
+  const html = `
+    <img src="&#104;ttps://evil.com/x.gif">
+    <img src="&#x68;ttps://evil.com/y.gif">
+    <img src="javascript:alert(1)">
+    <img src="data:text/html,<script>alert(1)</script>">
+    <a href="javascript:alert(1)">js link</a>
+    <div style="background:url(&#104;ttps://evil.com/z.png)">css</div>
+  `;
+  const out = isolateEmailHtml(html);
+  assert.doesNotMatch(out, /evil\.com/);
+  assert.doesNotMatch(out, /javascript:/i);
+  assert.doesNotMatch(out, /<script/i);
+  assert.match(out, /js link/);
+  assert.match(out, /css/);
+});
+
+test('unusual attributes and event handlers are removed', () => {
+  const html = `<p onmouseover="alert(1)" formaction="https://x" srcset="https://x 1x">text</p>
+    <img onerror="alert(1)" src="https://t.example/p.gif" srcset="https://t.example/a.jpg 1x">`;
+  const out = isolateEmailHtml(html);
+  assert.doesNotMatch(out, /onmouseover/i);
+  assert.doesNotMatch(out, /onerror/i);
+  assert.doesNotMatch(out, /formaction/i);
+  assert.doesNotMatch(out, /srcset/i);
+  assert.doesNotMatch(out, /https:\/\/t\.example/);
+  assert.match(out, /text/);
+});
+
+test('SVG and embedded content are stripped', () => {
+  const html = `
+    <svg onload="alert(1)"><script>alert(1)</script><rect width="1" height="1"/></svg>
+    <object data="https://evil/x"></object>
+    <embed src="https://evil/y">
+    <form action="https://evil/z"><input name="a"></form>
+    <iframe src="https://evil/frame"></iframe>
+    <p>kept</p>
+  `;
+  const out = isolateEmailHtml(html);
+  assert.doesNotMatch(out, /<svg/i);
+  assert.doesNotMatch(out, /<object/i);
+  assert.doesNotMatch(out, /<embed/i);
+  assert.doesNotMatch(out, /<form/i);
+  assert.doesNotMatch(out, /<iframe/i);
+  assert.doesNotMatch(out, /<script/i);
+  assert.doesNotMatch(out, /onload/i);
+  assert.match(out, /kept/);
+});
+
+test('CSS url and external font or media references are blocked', () => {
+  const html = `
+    <div style="background-image:url(https://evil.com/bg.png);font-family:url(https://evil.com/f.woff)">a</div>
+    <style>@import url(https://evil.com/x.css); body{background:url(https://evil.com/y.png)}</style>
+    <link rel="stylesheet" href="https://evil.com/z.css">
+    <audio src="https://evil.com/a.mp3"></audio>
+    <video src="https://evil.com/v.mp4"></video>
+    <p>visible</p>
+  `;
+  const out = isolateEmailHtml(html);
+  assert.doesNotMatch(out, /evil\.com/);
+  assert.doesNotMatch(out, /<style/i);
+  assert.doesNotMatch(out, /<link/i);
+  assert.doesNotMatch(out, /<audio/i);
+  assert.doesNotMatch(out, /<video/i);
+  assert.match(out, /visible/);
+});
+
+test('HTML breakout attempts do not escape the wrapper', () => {
+  const html = '</body></html><img src=x onerror=alert(1)><script>alert(1)</script><p>safe</p><!--</body>-->';
+  const out = isolateEmailHtml(html);
+  assert.doesNotMatch(out, /<script/i);
+  assert.doesNotMatch(out, /onerror/i);
+  assert.match(out, /safe/);
+  assert.equal((out.match(/<\/body>/gi) || []).length, 1);
+  assert.equal((out.match(/<\/html>/gi) || []).length, 1);
 });

@@ -133,7 +133,7 @@ Enjoy your permanent INBOX.
 ## Recent security fixes
 
 - **Expired lockout reset**: when a 15-minute lockout expires, the failed-attempt count is cleared so the user gets a fresh five attempts (not immediately re-locked).
-- **HTML email isolation**: HTML is rendered in a sandboxed iframe (`sandbox=""`, `referrerpolicy=no-referrer`, restrictive CSP). External images, stylesheets, scripts, and protocol-relative URLs are stripped or neutralized. Text and `data:` images remain readable.
+- **HTML email isolation**: HTML is sanitised with DOMPurify via purify-edge (parse5-based, Cloudflare Workers compatible) before display in a sandboxed iframe (`sandbox=""`, no scripts or same-origin, `referrerpolicy=no-referrer`, restrictive CSP). Scripts, event handlers, forms, frames, SVG, external images/CSS/fonts/media are removed. Safe formatting and data: raster images are kept; links remain as non-loading text.
 - **Recipient validation**: only a single well-formed `local@domain` matching the configured domain is accepted. Malformed, multi-address, or wrong-domain recipients are rejected.
 
 Run `npm test` to execute the security unit tests.

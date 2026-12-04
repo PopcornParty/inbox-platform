@@ -1,3 +1,5 @@
+import DOMPurify from 'purify-edge';
+
 /**
  * Pure helpers used by the Worker and by tests.
  */
@@ -76,52 +78,66 @@ export function parseRecipient(rawTo, domain) {
   return local;
 }
 
-function stripTags(html, tag) {
-  const open = new RegExp('<' + tag + '\\b[\\s\\S]*?<\\/' + tag + '>', 'gi');
-  const openOnly = new RegExp('<' + tag + '\\b[^>]*>', 'gi');
-  return html.replace(open, '').replace(openOnly, '');
+const FORBIDDEN_TAGS = [
+  'script', 'iframe', 'object', 'embed', 'form', 'style', 'link',
+  'meta', 'base', 'svg', 'math', 'audio', 'video', 'source', 'track',
+  'applet', 'frame', 'frameset', 'noscript', 'template'
+];
+
+function isSafeDataImage(value) {
+  if (typeof value !== 'string') return false;
+  const v = value.trim().toLowerCase();
+  // Only allow data:image/ raster types. Block SVG data URIs (scriptable).
+  if (!v.startsWith('data:image/')) return false;
+  if (v.startsWith('data:image/svg')) return false;
+  if (v.includes('<') || v.includes('script') || v.includes('javascript')) return false;
+  return true;
 }
 
-function isExternalUrl(value) {
-  if (!value) return false;
-  const v = value.trim().toLowerCase();
-  return v.startsWith('http:') || v.startsWith('https:') || v.startsWith('//') || v.startsWith('javascript:');
-}
+// Configure once. Hooks run after DOMPurify has parsed and cleaned the tree.
+DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+  if (!node || typeof node.getAttribute !== 'function') return;
+
+  if (node.hasAttribute('src')) {
+    const src = node.getAttribute('src') || '';
+    if (!isSafeDataImage(src)) node.removeAttribute('src');
+  }
+  if (node.hasAttribute('srcset')) node.removeAttribute('srcset');
+  if (node.hasAttribute('poster')) node.removeAttribute('poster');
+  if (node.hasAttribute('background')) node.removeAttribute('background');
+
+  if (node.hasAttribute('style')) {
+    let style = node.getAttribute('style') || '';
+    style = style.replace(/url\s*\([^)]*\)/gi, 'none');
+    style = style.replace(/@import[^;]*/gi, '');
+    style = style.replace(/expression\s*\([^)]*\)/gi, '');
+    node.setAttribute('style', style);
+  }
+
+  // Keep link text readable but do not allow the href to load or navigate.
+  const tag = (node.tagName || '').toLowerCase();
+  if (tag === 'a') {
+    node.removeAttribute('href');
+    node.removeAttribute('target');
+    node.removeAttribute('rel');
+  }
+});
 
 /**
- * Isolate HTML email content so it cannot load remote resources or run scripts.
- * Returns a full document with a restrictive CSP suitable for a sandboxed srcdoc iframe.
- * Inline text and data: images remain readable; external trackers do not load.
+ * Isolate HTML email content using DOMPurify (via purify-edge, parse5-based).
+ * Removes scripts, event handlers, forms, frames, and external resources.
+ * Safe formatting and data: raster images are preserved. Links keep their text
+ * but do not load. Result is wrapped with a restrictive CSP for the sandboxed iframe.
  */
 export function isolateEmailHtml(html) {
-  let s = typeof html === 'string' ? html : '';
-
-  // Drop elements that can load resources or execute code.
-  for (const tag of ['script', 'iframe', 'object', 'embed', 'form', 'link', 'meta', 'base', 'style']) {
-    s = stripTags(s, tag);
-  }
-  s = s.replace(/<\/script>/gi, '');
-
-  // Prevent breakout from our wrapper.
-  s = s.replace(/<\/(?:head|body|html)>/gi, '');
-
-  // Strip event handlers.
-  s = s.replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-
-  // Neutralize external and dangerous URLs in common attributes. Preserve data: images.
-  s = s.replace(/\s(src|href|background|poster|action|formaction)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/gi, (m, attr, _q, dquoted, squoted, bare) => {
-    const value = dquoted ?? squoted ?? bare ?? '';
-    if (isExternalUrl(value)) return ' ' + attr + '="about:blank"';
-    return m;
+  const raw = typeof html === 'string' ? html : '';
+  const clean = DOMPurify.sanitize(raw, {
+    FORBID_TAGS: FORBIDDEN_TAGS,
+    FORBID_ATTR: ['srcset', 'poster', 'formaction'],
+    ALLOW_DATA_ATTR: false,
+    ADD_ATTR: [],
   });
 
-  // srcset can contain multiple external URLs; drop it entirely.
-  s = s.replace(/\ssrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' srcset=""');
-
-  // CSS url() and @import pointing at external resources.
-  s = s.replace(/url\(\s*['"]?(?:https?:)?\/\/[^)'"]+['"]?\s*\)/gi, 'url(about:blank)');
-  s = s.replace(/@import\s+(?:url\()?['"]?(?:https?:)?\/\/[^)'";]+['"]?\)?/gi, '');
-
-  const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><base href="about:blank"></head><body>${s}</body></html>`;
+  const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><base href="about:blank"></head><body>${clean}</body></html>`;
 }
