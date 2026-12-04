@@ -1,8 +1,7 @@
 import PostalMime from 'postal-mime';
+import { evaluateLockout, parseRecipient, isolateEmailHtml, MAX_LOGIN_ATTEMPTS, LOCKOUT_MS } from './utils.js';
 
 const COOKIE_NAME = 'inbox_session';
-const MAX_LOGIN_ATTEMPTS = 5;
-const LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
 const SESSION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 function json(data, status = 200, extraHeaders = {}) {
@@ -32,16 +31,20 @@ async function isAuthenticated(request, env) {
 
 async function checkRateLimit(env, ip) {
   const row = await env.DB.prepare('SELECT attempts, locked_until FROM login_attempts WHERE ip = ?').bind(ip).first();
-  if (!row) return { allowed: true };
-  if (row.locked_until && row.locked_until > Date.now()) {
-    return { allowed: false, retryAfter: Math.ceil((row.locked_until - Date.now()) / 1000) };
+  const decision = evaluateLockout(row, Date.now(), MAX_LOGIN_ATTEMPTS, LOCKOUT_MS);
+
+  if (decision.action === 'reset_and_allow') {
+    await env.DB.prepare('UPDATE login_attempts SET attempts = 0, locked_until = 0 WHERE ip = ?').bind(ip).run();
+    return { allowed: true, attempts: 0 };
   }
-  if (row.attempts >= MAX_LOGIN_ATTEMPTS) {
-    const lockedUntil = Date.now() + LOCKOUT_MS;
-    await env.DB.prepare('UPDATE login_attempts SET locked_until = ? WHERE ip = ?').bind(lockedUntil, ip).run();
-    return { allowed: false, retryAfter: Math.ceil(LOCKOUT_MS / 1000) };
+  if (decision.action === 'deny') {
+    return { allowed: false, retryAfter: decision.retryAfter };
   }
-  return { allowed: true, attempts: row.attempts };
+  if (decision.action === 'lock') {
+    await env.DB.prepare('UPDATE login_attempts SET locked_until = ? WHERE ip = ?').bind(decision.lockedUntil, ip).run();
+    return { allowed: false, retryAfter: decision.retryAfter };
+  }
+  return { allowed: true, attempts: decision.attempts };
 }
 
 async function recordFailedAttempt(env, ip) {
@@ -66,12 +69,9 @@ async function clearFailedAttempts(env, ip) {
 export default {
   async email(message, env, ctx) {
     try {
-      const to = (message.to || '').toLowerCase();
       const domain = (env.DOMAIN || '').toLowerCase();
-      if (!domain || !to.endsWith('@' + domain)) return;
-
-      const local = to.split('@')[0];
-      if (!local || local.length > 64) return;
+      const local = parseRecipient(message.to, domain);
+      if (!local) return;
 
       let addr = await env.DB.prepare('SELECT id FROM addresses WHERE local = ?').bind(local).first();
       if (!addr) {
@@ -211,12 +211,15 @@ export default {
         return json(results);
       }
 
-      if (path.startsWith('/api/message/') && request.method === 'GET') {
+      if (path.startsWith('/api/message/') && request.method === 'GET' && !path.endsWith('/read')) {
         const id = parseInt(path.split('/')[3], 10);
         if (!Number.isInteger(id) || id <= 0) return json({ error: 'Invalid ID' }, 400);
         const msg = await env.DB.prepare('SELECT * FROM messages WHERE id = ?').bind(id).first();
         if (!msg) return json({ error: 'Not found' }, 404);
         await env.DB.prepare('UPDATE messages SET is_read = 1 WHERE id = ?').bind(id).run();
+        if (msg.html_body) {
+          msg.html_body = isolateEmailHtml(msg.html_body);
+        }
         return json(msg);
       }
 
