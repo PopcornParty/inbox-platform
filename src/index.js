@@ -88,8 +88,10 @@ async function createMailtmAccount(local, domain) {
     body: JSON.stringify({ address, password })
   });
   if (!createRes.ok) {
-    const err = await createRes.text();
-    throw new Error(`Create account failed: ${createRes.status} ${err}`);
+    const err = (await createRes.text().catch(() => '')).slice(0, 700);
+    const ray = createRes.headers.get('cf-ray') || createRes.headers.get('x-request-id') || 'not provided';
+    const type = createRes.headers.get('content-type') || 'unknown';
+    throw new Error(`Create account failed: HTTP ${createRes.status}; response type: ${type}; request ID: ${ray}; response: ${err || '(empty response)'}`);
   }
   const account = await createRes.json();
 
