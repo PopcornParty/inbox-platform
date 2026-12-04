@@ -2,7 +2,7 @@ import { evaluateLockout, isolateEmailHtml, MAX_LOGIN_ATTEMPTS, LOCKOUT_MS } fro
 
 const COOKIE_NAME = 'inbox_session';
 const SESSION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-const MAILTM_API = 'https://api.mail.tm';
+const GRABMAIL_API = 'https://grabmail.io/api/v1';
 
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -66,139 +66,87 @@ async function clearFailedAttempts(env, ip) {
   await env.DB.prepare('DELETE FROM login_attempts WHERE ip = ?').bind(ip).run();
 }
 
-async function getMailtmDomain() {
-  // mail.tm's public /domains endpoint is returning 403 from Cloudflare Workers.
-  // The active public domain confirmed from the user's direct API response is used
-  // temporarily so we can test whether account creation itself is allowed.
-  return 'uploading.com';
-}
-
-async function createMailtmAccount(local, domain) {
-  const address = `${local}@${domain}`;
-  const password = crypto.randomUUID() + crypto.randomUUID();
-  const createRes = await fetch(`${MAILTM_API}/accounts`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/ld+json',
-      Accept: 'application/ld+json, application/json',
-      'User-Agent': 'PopcornInbox/1.0 (mail.tm API client)',
-      Referer: 'https://mail.tm/',
-      Origin: 'https://mail.tm'
-    },
-    body: JSON.stringify({ address, password })
-  });
-  if (!createRes.ok) {
-    const err = (await createRes.text().catch(() => '')).slice(0, 700);
-    const ray = createRes.headers.get('cf-ray') || createRes.headers.get('x-request-id') || 'not provided';
-    const type = createRes.headers.get('content-type') || 'unknown';
-    throw new Error(`Create account failed: HTTP ${createRes.status}; response type: ${type}; request ID: ${ray}; response: ${err || '(empty response)'}`);
+async function createGrabMailAddress(local) {
+  // GrabMail public mailboxes are address-based, not registered accounts.
+  // Keep the primary address private and display the provider's safer alias.
+  const providerAddress = `${local}@grabmail.io`;
+  const url = new URL(`${GRABMAIL_API}/mailbox`);
+  url.searchParams.set('address', providerAddress);
+  const res = await fetch(url.toString(), { headers: { Accept: 'application/json' } });
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => '')).slice(0, 300);
+    throw new Error(`GrabMail could not open this inbox: HTTP ${res.status}${detail ? ` — ${detail}` : ''}`);
   }
-  const account = await createRes.json();
-
-  const tokenRes = await fetch(`${MAILTM_API}/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ address, password })
-  });
-  if (!tokenRes.ok) throw new Error('Failed to get token');
-  const tokenData = await tokenRes.json();
-
-  return { address, password, token: tokenData.token, id: account.id };
+  const data = await res.json();
+  if (typeof data.alias !== 'string' || !data.alias.includes('@')) {
+    throw new Error('GrabMail did not return an inbox alias. Please try again.');
+  }
+  return { address: data.alias, providerAddress };
 }
 
 async function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function refreshMailtmToken(addressRow) {
-  const tokenRes = await fetch(`${MAILTM_API}/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ address: addressRow.full_address, password: addressRow.password })
-  });
-  if (!tokenRes.ok) throw new Error(`Token refresh failed: ${tokenRes.status}`);
-  const tokenData = await tokenRes.json();
-  return tokenData.token;
-}
-
-async function syncMessages(env, addressRow, options = {}) {
-  if (!addressRow.token && !addressRow.password) return { success: false, reason: 'no credentials' };
-  let token = addressRow.token;
-  let retries = 0;
-  const maxRetries = 3;
-
-  while (retries < maxRetries) {
-    try {
-      const res = await fetch(`${MAILTM_API}/messages`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-
-      if (res.status === 401 && addressRow.password) {
-        // Token expired, refresh once
-        token = await refreshMailtmToken(addressRow);
-        await env.DB.prepare('UPDATE addresses SET token = ? WHERE id = ?').bind(token, addressRow.id).run();
-        addressRow.token = token;
-        retries++;
-        continue;
-      }
-
-      if (res.status === 429) {
-        const retryAfter = parseInt(res.headers.get('Retry-After') || '2', 10);
-        await sleep(Math.min(retryAfter * 1000, 5000));
-        retries++;
-        continue;
-      }
-
-      if (!res.ok) {
-        console.error(`Sync list failed for ${addressRow.full_address}: ${res.status}`);
-        retries++;
-        await sleep(1000 * retries);
-        continue;
-      }
-
-      const data = await res.json();
-      const msgs = data['hydra:member'] || [];
-      let newCount = 0;
-
-      for (const m of msgs) {
-        const exists = await env.DB.prepare('SELECT id FROM messages WHERE external_id = ?').bind(m.id).first();
-        if (exists) continue;
-
-        // Fetch full message with small delay
-        await sleep(120);
-        const fullRes = await fetch(`${MAILTM_API}/messages/${m.id}`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        if (!fullRes.ok) {
-          if (fullRes.status === 429) await sleep(2000);
-          continue;
-        }
-        const full = await fullRes.json();
-        const fromAddr = (full.from?.address || m.from?.address || '').slice(0, 320);
-        const fromName = (full.from?.name || m.from?.name || '').slice(0, 200);
-        const subject = (full.subject || m.subject || '(no subject)').slice(0, 500);
-        const text = (full.text || full.intro || '').slice(0, 100000);
-        const html = (full.html || '').slice(0, 200000);
-        const received = new Date(full.createdAt || m.createdAt || Date.now()).getTime();
-
-        await env.DB.prepare(
-          `INSERT INTO messages (address_id, external_id, from_addr, from_name, subject, text_body, html_body, received_at, is_read)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
-        ).bind(addressRow.id, m.id, fromAddr, fromName, subject, text, html, received).run();
-        newCount++;
-      }
-
-      // Mark successful sync only after messages are stored
-      const now = Date.now();
-      await env.DB.prepare('UPDATE addresses SET last_synced_at = ? WHERE id = ?').bind(now, addressRow.id).run();
-      return { success: true, newCount, syncedAt: now };
-    } catch (err) {
-      console.error('Sync error for', addressRow.full_address, err);
-      retries++;
-      await sleep(1500 * retries);
-    }
+async function syncMessages(env, addressRow) {
+  const providerAddress = addressRow.password;
+  if (!providerAddress || !providerAddress.includes('@')) {
+    return { success: false, reason: 'missing provider address' };
   }
-  return { success: false, reason: 'max retries' };
+
+  try {
+    const mailboxUrl = new URL(`${GRABMAIL_API}/mailbox`);
+    mailboxUrl.searchParams.set('address', providerAddress);
+    const res = await fetch(mailboxUrl.toString(), { headers: { Accept: 'application/json' } });
+    if (!res.ok) {
+      console.error(`GrabMail list failed for address ${addressRow.id}: ${res.status}`);
+      return { success: false, reason: `provider HTTP ${res.status}` };
+    }
+
+    const data = await res.json();
+    const msgs = Array.isArray(data.messages) ? data.messages : [];
+    let newCount = 0;
+
+    for (const m of msgs) {
+      if (!m?.id) continue;
+      const exists = await env.DB.prepare('SELECT id FROM messages WHERE external_id = ?').bind(m.id).first();
+      if (exists) continue;
+
+      // GrabMail permits one mailbox read per second; keep detail fetches paced.
+      await sleep(1100);
+      const messageUrl = new URL(`${GRABMAIL_API}/message/${encodeURIComponent(m.id)}`);
+      messageUrl.searchParams.set('mailbox', providerAddress);
+      const fullRes = await fetch(messageUrl.toString(), { headers: { Accept: 'application/json' } });
+      if (!fullRes.ok) {
+        console.error(`GrabMail message fetch failed: ${fullRes.status}`);
+        continue;
+      }
+      const full = await fullRes.json();
+      const fromValue = full.from || m.from || '';
+      const fromAddr = (typeof fromValue === 'string' ? fromValue : (fromValue.address || '')).slice(0, 320);
+      const fromName = (typeof fromValue === 'object' && fromValue ? (fromValue.name || '') : '').slice(0, 200);
+      const subject = (full.subject || m.subject || '(no subject)').slice(0, 500);
+      const text = (full.text || full.intro || '').slice(0, 100000);
+      const htmlValue = full.html;
+      const html = (typeof htmlValue === 'string' ? htmlValue : '').slice(0, 200000);
+      const received = new Date(full.date || m.date || Date.now()).getTime();
+
+      await env.DB.prepare(
+        `INSERT INTO messages (address_id, external_id, from_addr, from_name, subject, text_body, html_body, received_at, is_read)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
+      ).bind(addressRow.id, m.id, fromAddr, fromName, subject, text, html, Number.isFinite(received) ? received : Date.now()).run();
+      newCount++;
+    }
+
+    const now = Date.now();
+    await env.DB.prepare('UPDATE addresses SET last_synced_at = ? WHERE id = ?').bind(now, addressRow.id).run();
+    // Keep local copies for seven days, then clear them automatically.
+    await env.DB.prepare('DELETE FROM messages WHERE received_at < ?').bind(now - 7 * 24 * 60 * 60 * 1000).run();
+    return { success: true, newCount, syncedAt: now };
+  } catch (err) {
+    console.error('GrabMail sync error for address', addressRow.id, err);
+    return { success: false, reason: 'provider request failed' };
+  }
 }
 
 async function syncAllAddresses(env) {
@@ -242,7 +190,7 @@ export default {
     try {
       if (path === '/api/config' && request.method === 'GET') {
         // No longer needs domain config; frontend uses full addresses
-        return json({ provider: 'mail.tm' });
+        return json({ provider: 'GrabMail', domain: 'grabmail.io' });
       }
 
       if (path === '/api/login' && request.method === 'POST') {
@@ -304,20 +252,20 @@ export default {
         const body = await request.json().catch(() => ({}));
         let local = '';
         if (body.random === true) {
-          local = 'inbox' + crypto.randomUUID().slice(0, 10);
+          local = 'inbox' + crypto.randomUUID().replace(/-/g, '').slice(0, 16);
         } else if (typeof body.local === 'string') {
-          local = body.local.toLowerCase().trim().replace(/[^a-z0-9._-]/g, '');
+          const requested = body.local.toLowerCase().trim().replace(/[^a-z0-9._-]/g, '').slice(0, 40);
+          local = requested ? requested + '-' + crypto.randomUUID().replace(/-/g, '').slice(0, 10) : '';
         }
         if (!local || local.length < 1 || local.length > 64) {
           return json({ error: 'Invalid username' }, 400);
         }
 
         try {
-          const domain = await getMailtmDomain();
-          const created = await createMailtmAccount(local, domain);
+          const created = await createGrabMailAddress(local);
           const result = await env.DB.prepare(
-            'INSERT INTO addresses (local, full_address, password, token, account_external_id, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id, local, full_address, created_at'
-          ).bind(local, created.address, created.password, created.token, created.id, Date.now()).first();
+            'INSERT INTO addresses (local, full_address, password, token, account_external_id, created_at) VALUES (?, ?, ?, NULL, NULL, ?) RETURNING id, local, full_address, created_at'
+          ).bind(local, created.address, created.providerAddress, Date.now()).first();
           return json(result);
         } catch (e) {
           console.error(e);
@@ -328,16 +276,6 @@ export default {
       if (path.startsWith('/api/addresses/') && request.method === 'DELETE') {
         const id = parseInt(path.split('/')[3], 10);
         if (!Number.isInteger(id) || id <= 0) return json({ error: 'Invalid ID' }, 400);
-        // Optionally delete on mail.tm too
-        const addr = await env.DB.prepare('SELECT token, account_external_id FROM addresses WHERE id = ?').bind(id).first();
-        if (addr?.token && addr.account_external_id) {
-          try {
-            await fetch(`${MAILTM_API}/accounts/${addr.account_external_id}`, {
-              method: 'DELETE',
-              headers: { Authorization: `Bearer ${addr.token}` }
-            });
-          } catch {}
-        }
         await env.DB.prepare('DELETE FROM messages WHERE address_id = ?').bind(id).run();
         await env.DB.prepare('DELETE FROM addresses WHERE id = ?').bind(id).run();
         return json({ success: true });
