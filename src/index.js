@@ -292,7 +292,7 @@ export default {
         // Never contact GrabMail just by opening an inbox or typing in search.
         // Manual refresh is limited to one provider check per address every five minutes.
         const forceRefresh = url.searchParams.get('refresh') === '1';
-        const refreshAllowed = !addr.last_synced_at || Date.now() - addr.last_synced_at >= 5 * 60 * 1000;
+        const refreshAllowed = !addr.last_synced_at || Date.now() - addr.last_synced_at >= 30 * 60 * 1000;
         if (forceRefresh && refreshAllowed) {
           await syncMessages(env, addr);
         }
