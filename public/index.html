@@ -243,10 +243,10 @@
         const card = document.createElement('div');
         card.className = 'card';
         const h3 = document.createElement('h3');
-        h3.textContent = addr.local;
+        h3.textContent = addr.full_address.split('@')[0];
         const emailDiv = document.createElement('div');
         emailDiv.className = 'email';
-        emailDiv.textContent = addr.local + '@' + DOMAIN;
+        emailDiv.textContent = addr.full_address;
         const meta = document.createElement('div');
         meta.style.cssText = 'font-size:0.85rem; color:var(--text-muted); margin-top:8px;';
         meta.textContent = 'Created ' + new Date(addr.created_at).toLocaleDateString();
@@ -279,7 +279,7 @@
       currentAddressId = addr.id;
       document.getElementById('dashboard').classList.add('hidden');
       document.getElementById('inbox-view').classList.remove('hidden');
-      document.getElementById('current-email').textContent = addr.local + '@' + DOMAIN;
+      document.getElementById('current-email').textContent = addr.full_address;
       loadMessages();
     }
 
