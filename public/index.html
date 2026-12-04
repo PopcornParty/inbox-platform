@@ -300,8 +300,9 @@
       currentAddressId = null;
     };
 
-    async function loadMessages(search = '') {
-      const data = await api('/api/messages/' + currentAddressId + '?q=' + encodeURIComponent(search));
+    async function loadMessages(search = '', forceRefresh = false) {
+      const refreshParam = forceRefresh ? '&refresh=1' : '';
+      const data = await api('/api/messages/' + currentAddressId + '?q=' + encodeURIComponent(search) + refreshParam);
       const msgs = data.messages || data; // backward compat
       const lastSync = data.last_synced_at;
       const syncDisplay = document.getElementById('last-sync-display');
@@ -346,7 +347,7 @@
     }
 
     document.getElementById('search-input').oninput = (e) => loadMessages(e.target.value);
-    document.getElementById('refresh-btn').onclick = () => loadMessages(document.getElementById('search-input').value);
+    document.getElementById('refresh-btn').onclick = () => loadMessages(document.getElementById('search-input').value, true);
 
     document.getElementById('delete-address-btn').onclick = async () => {
       if (!confirm('Delete this address and all its messages?')) return;
