@@ -3,6 +3,7 @@ import { evaluateLockout, isolateEmailHtml, MAX_LOGIN_ATTEMPTS, LOCKOUT_MS } fro
 const COOKIE_NAME = 'inbox_session';
 const SESSION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const GRABMAIL_API = 'https://grabmail.io/api/v1';
+const CATCHMAIL_API = 'https://api.catchmail.io/api/v1';
 
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -66,43 +67,51 @@ async function clearFailedAttempts(env, ip) {
   await env.DB.prepare('DELETE FROM login_attempts WHERE ip = ?').bind(ip).run();
 }
 
-async function createGrabMailAddress(local) {
-  // GrabMail public mailboxes are address-based, not registered accounts.
-  // Keep the primary address private and display the provider's safer alias.
-  const providerAddress = `${local}@grabmail.io`;
-  const url = new URL(`${GRABMAIL_API}/mailbox`);
-  url.searchParams.set('address', providerAddress);
-  const res = await fetch(url.toString(), { headers: { Accept: 'application/json' } });
-  if (!res.ok) {
-    const detail = (await res.text().catch(() => '')).slice(0, 300);
-    throw new Error(`GrabMail could not open this inbox: HTTP ${res.status}${detail ? ` — ${detail}` : ''}`);
-  }
-  const data = await res.json();
-  if (typeof data.alias !== 'string' || !data.alias.includes('@')) {
-    throw new Error('GrabMail did not return an inbox alias. Please try again.');
-  }
-  return { address: data.alias, providerAddress };
+async function createCatchmailAddress(local) {
+  // Catchmail creates public-domain inboxes on first use; no mailbox setup call is needed.
+  const address = `${local}@catchmail.io`;
+  return { address, providerAddress: address };
 }
 
 async function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+async function fetchCatchmail(env, url) {
+  // Catchmail documents a maximum of one anonymous request per second per IP.
+  await env.DB.prepare(
+    'CREATE TABLE IF NOT EXISTS provider_rate_limits (provider TEXT PRIMARY KEY, next_allowed_at INTEGER NOT NULL)'
+  ).run();
+  const now = Date.now();
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO provider_rate_limits (provider, next_allowed_at) VALUES ('catchmail', 0)"
+  ).run();
+  const reservation = await env.DB.prepare(
+    "UPDATE provider_rate_limits SET next_allowed_at = ? WHERE provider = 'catchmail' AND next_allowed_at <= ? RETURNING next_allowed_at"
+  ).bind(now + 1100, now).first();
+  if (!reservation) {
+    throw new Error('Catchmail rate limit: wait at least one second before refreshing again.');
+  }
+  return fetch(url, { headers: { Accept: 'application/json' } });
+}
+
 async function syncMessages(env, addressRow) {
-  const providerAddress = addressRow.password;
+  const isCatchmail = addressRow.token === 'catchmail';
+  const providerAddress = isCatchmail ? addressRow.password : addressRow.password;
   if (!providerAddress || !providerAddress.includes('@')) {
     return { success: false, reason: 'missing provider address' };
   }
 
   try {
-    // Record the attempt first so a provider outage/429 cannot cause rapid retries.
     const attemptAt = Date.now();
-    await env.DB.prepare('UPDATE addresses SET last_synced_at = ? WHERE id = ?').bind(attemptAt, addressRow.id).run();
-    const mailboxUrl = new URL(`${GRABMAIL_API}/mailbox`);
+    const mailboxUrl = new URL(isCatchmail ? `${CATCHMAIL_API}/mailbox` : `${GRABMAIL_API}/mailbox`);
     mailboxUrl.searchParams.set('address', providerAddress);
-    const res = await fetch(mailboxUrl.toString(), { headers: { Accept: 'application/json' } });
+    const res = isCatchmail
+      ? await fetchCatchmail(env, mailboxUrl.toString())
+      : await fetch(mailboxUrl.toString(), { headers: { Accept: 'application/json' } });
+    await env.DB.prepare('UPDATE addresses SET last_synced_at = ? WHERE id = ?').bind(attemptAt, addressRow.id).run();
     if (!res.ok) {
-      console.error(`GrabMail list failed for address ${addressRow.id}: ${res.status}`);
+      console.error(`${isCatchmail ? 'Catchmail' : 'GrabMail'} list failed for address ${addressRow.id}: ${res.status}`);
       return { success: false, reason: `provider HTTP ${res.status}` };
     }
 
@@ -112,16 +121,20 @@ async function syncMessages(env, addressRow) {
 
     for (const m of msgs) {
       if (!m?.id) continue;
-      const exists = await env.DB.prepare('SELECT id FROM messages WHERE external_id = ?').bind(m.id).first();
+      const exists = await env.DB.prepare('SELECT id FROM messages WHERE external_id = ? AND address_id = ?')
+        .bind(String(m.id), addressRow.id).first();
       if (exists) continue;
 
-      // GrabMail permits one mailbox read per second; keep detail fetches paced.
-      await sleep(1100);
-      const messageUrl = new URL(`${GRABMAIL_API}/message/${encodeURIComponent(m.id)}`);
+      if (isCatchmail) await sleep(1100);
+      const messageUrl = new URL(
+        `${isCatchmail ? CATCHMAIL_API : GRABMAIL_API}/message/${encodeURIComponent(m.id)}`
+      );
       messageUrl.searchParams.set('mailbox', providerAddress);
-      const fullRes = await fetch(messageUrl.toString(), { headers: { Accept: 'application/json' } });
+      const fullRes = isCatchmail
+        ? await fetchCatchmail(env, messageUrl.toString())
+        : await fetch(messageUrl.toString(), { headers: { Accept: 'application/json' } });
       if (!fullRes.ok) {
-        console.error(`GrabMail message fetch failed: ${fullRes.status}`);
+        console.error(`${isCatchmail ? 'Catchmail' : 'GrabMail'} message fetch failed: ${fullRes.status}`);
         continue;
       }
       const full = await fullRes.json();
@@ -129,26 +142,26 @@ async function syncMessages(env, addressRow) {
       const fromAddr = (typeof fromValue === 'string' ? fromValue : (fromValue.address || '')).slice(0, 320);
       const fromName = (typeof fromValue === 'object' && fromValue ? (fromValue.name || '') : '').slice(0, 200);
       const subject = (full.subject || m.subject || '(no subject)').slice(0, 500);
-      const text = (full.text || full.intro || '').slice(0, 100000);
-      const htmlValue = full.html;
+      const body = full.body && typeof full.body === 'object' ? full.body : full;
+      const text = (body.text || full.intro || '').slice(0, 100000);
+      const htmlValue = body.html;
       const html = (typeof htmlValue === 'string' ? htmlValue : '').slice(0, 200000);
       const received = new Date(full.date || m.date || Date.now()).getTime();
 
       await env.DB.prepare(
         `INSERT INTO messages (address_id, external_id, from_addr, from_name, subject, text_body, html_body, received_at, is_read)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
-      ).bind(addressRow.id, m.id, fromAddr, fromName, subject, text, html, Number.isFinite(received) ? received : Date.now()).run();
+      ).bind(addressRow.id, String(m.id), fromAddr, fromName, subject, text, html, Number.isFinite(received) ? received : Date.now()).run();
       newCount++;
     }
 
     const now = Date.now();
     await env.DB.prepare('UPDATE addresses SET last_synced_at = ? WHERE id = ?').bind(now, addressRow.id).run();
-    // Keep local copies for seven days, then clear them automatically.
     await env.DB.prepare('DELETE FROM messages WHERE received_at < ?').bind(now - 7 * 24 * 60 * 60 * 1000).run();
     return { success: true, newCount, syncedAt: now };
   } catch (err) {
-    console.error('GrabMail sync error for address', addressRow.id, err);
-    return { success: false, reason: 'provider request failed' };
+    console.error(`${isCatchmail ? 'Catchmail' : 'GrabMail'} sync error for address`, addressRow.id, err);
+    return { success: false, reason: err.message || 'provider request failed' };
   }
 }
 
@@ -162,7 +175,7 @@ async function syncAllAddresses(env) {
 
   for (const addr of addresses) {
     try {
-      const result = await syncMessages(env, addr);
+      const result = const refreshResult = await syncMessages(env, addr);
       if (result.success) successCount++;
       else failCount++;
       // Respect rate limits: delay between addresses
@@ -178,10 +191,6 @@ async function syncAllAddresses(env) {
 }
 
 export default {
-  async scheduled(controller, env, ctx) {
-    ctx.waitUntil(syncAllAddresses(env));
-  },
-
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -193,7 +202,7 @@ export default {
     try {
       if (path === '/api/config' && request.method === 'GET') {
         // No longer needs domain config; frontend uses full addresses
-        return json({ provider: 'GrabMail', domain: 'grabmail.io' });
+        return json({ provider: 'Catchmail', domain: 'catchmail.io' });
       }
 
       if (path === '/api/login' && request.method === 'POST') {
@@ -265,9 +274,9 @@ export default {
         }
 
         try {
-          const created = await createGrabMailAddress(local);
+          const created = await createCatchmailAddress(local);
           const result = await env.DB.prepare(
-            'INSERT INTO addresses (local, full_address, password, token, account_external_id, created_at) VALUES (?, ?, ?, NULL, NULL, ?) RETURNING id, local, full_address, created_at'
+            'INSERT INTO addresses (local, full_address, password, token, account_external_id, created_at) VALUES (?, ?, ?, \'catchmail\', NULL, ?) RETURNING id, local, full_address, created_at'
           ).bind(local, created.address, created.providerAddress, Date.now()).first();
           return json(result);
         } catch (e) {
@@ -289,8 +298,7 @@ export default {
         if (!Number.isInteger(addressId) || addressId <= 0) return json({ error: 'Invalid ID' }, 400);
         const addr = await env.DB.prepare('SELECT * FROM addresses WHERE id = ?').bind(addressId).first();
         if (!addr) return json({ error: 'Not found' }, 404);
-        // Only the user's manual Refresh action contacts GrabMail.
-        // No automatic polling and no cooldown on manual refreshes.
+        // Only the user's manual Refresh action contacts the provider. No background polling.
         const forceRefresh = url.searchParams.get('refresh') === '1';
         if (forceRefresh) {
           await syncMessages(env, addr);
@@ -307,7 +315,7 @@ export default {
         const { results } = await env.DB.prepare(query).bind(...binds).all();
         // Include latest sync time so frontend can show it
         const addrFresh = await env.DB.prepare('SELECT last_synced_at FROM addresses WHERE id = ?').bind(addressId).first();
-        return json({ messages: results, last_synced_at: addrFresh?.last_synced_at || null });
+        return json({ messages: results, last_synced_at: addrFresh?.last_synced_at || null, refresh_result: forceRefresh ? refreshResult : null });
       }
 
       if (path.startsWith('/api/message/') && request.method === 'GET' && !path.endsWith('/read')) {
