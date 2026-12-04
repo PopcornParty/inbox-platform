@@ -105,14 +105,13 @@ export function isolateEmailHtml(html) {
     .replace(/<\/(?:head|body|html)>/gi, '')
     // Strip event handlers.
     .replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    // Neutralize javascript: and other dangerous schemes in href/src/etc.
+    // Neutralize javascript: schemes.
     .replace(/\s(src|href|background|poster|action|formaction|data)\s*=\s*(?:"javascript:[^"]*"|'javascript:[^']*'|javascript:[^\s>]+)/gi, ' $1="about:blank"')
-    // External http(s) and protocol-relative URLs in common resource attributes -> about:blank.
-    // data: is preserved so inline images still render.
+    // External http(s) and protocol-relative URLs -> about:blank. data: is preserved.
     .replace(/\s(src|href|background|poster|action|formaction)\s*=\s*(?:"(?:https?:)?\/\/[^"]]*"]"|'(?:https?:)?\/\/[^']*'|(?:https?:)?\/\/[^\s>]+)/gi, ' $1="about:blank"')
     // srcset can contain multiple external URLs.
     .replace(/\ssrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' srcset=""')
-    // CSS url() pointing at external resources (http, https, protocol-relative).
+    // CSS url() pointing at external resources.
     .replace(/url\(\s*['"]?(?:https?:)?\/\/[^)'"]+['"]?\s*\)/gi, 'url(about:blank)')
     // @import of external stylesheets.
     .replace(/@import\s+(?:url\()?['"]?(?:https?:)?\/\/[^)'";]+['"]?\)?/gi, '');
