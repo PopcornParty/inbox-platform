@@ -70,7 +70,12 @@ async function getMailtmDomain() {
   let res;
   try {
     res = await fetch(`${MAILTM_API}/domains`, {
-      headers: { Accept: 'application/ld+json, application/json' }
+      headers: {
+        Accept: 'application/ld+json, application/json',
+        'User-Agent': 'PopcornInbox/1.0 (mail.tm API client)',
+        Referer: 'https://mail.tm/',
+        Origin: 'https://mail.tm'
+      }
     });
   } catch (err) {
     throw new Error(`Email provider could not be reached: ${String(err?.message || err).slice(0, 180)}`);
