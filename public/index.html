@@ -349,7 +349,10 @@
       body.innerHTML = '';
       if (msg.html_body) {
         const iframe = document.createElement('iframe');
+        // sandbox disables scripts, forms, top-navigation, and same-origin access.
         iframe.setAttribute('sandbox', '');
+        iframe.setAttribute('referrerpolicy', 'no-referrer');
+        iframe.setAttribute('csp', "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'");
         iframe.style.cssText = 'width:100%; min-height:400px; border:none; background:white;';
         iframe.srcdoc = msg.html_body;
         body.appendChild(iframe);

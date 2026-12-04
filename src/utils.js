@@ -71,10 +71,21 @@ export function parseRecipient(rawTo, domain) {
 
   if (local.length < 1 || local.length > 64) return null;
   if (local.includes('..') || local.startsWith('.') || local.endsWith('.') || local.startsWith('-') || local.endsWith('-')) return null;
-  // Single char or safe local: letters, digits, and interior . _ -
   if (!/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(local)) return null;
 
   return local;
+}
+
+function stripTags(html, tag) {
+  const open = new RegExp('<' + tag + '\\b[\\s\\S]*?<\\/' + tag + '>', 'gi');
+  const openOnly = new RegExp('<' + tag + '\\b[^>]*>', 'gi');
+  return html.replace(open, '').replace(openOnly, '');
+}
+
+function isExternalUrl(value) {
+  if (!value) return false;
+  const v = value.trim().toLowerCase();
+  return v.startsWith('http:') || v.startsWith('https:') || v.startsWith('//') || v.startsWith('javascript:');
 }
 
 /**
@@ -83,38 +94,33 @@ export function parseRecipient(rawTo, domain) {
  * Inline text and data: images remain readable; external trackers do not load.
  */
 export function isolateEmailHtml(html) {
-  const raw = typeof html === 'string' ? html : '';
+  let s = typeof html === 'string' ? html : '';
 
-  let s = raw
-    // Drop elements that can load resources or execute code.
-    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
-    .replace(/<script\b[^>]*>/gi, '')
-    .replace(/<\/script>/gi, '')
-    .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
-    .replace(/<iframe\b[^>]*>/gi, '')
-    .replace(/<object\b[\s\S]*?<\/object>/gi, '')
-    .replace(/<object\b[^>]*>/gi, '')
-    .replace(/<embed\b[^>]*>/gi, '')
-    .replace(/<form\b[\s\S]*?<\/form>/gi, '')
-    .replace(/<form\b[^>]*>/gi, '')
-    .replace(/<link\b[^>]*>/gi, '')
-    .replace(/<meta\b[^>]*>/gi, '')
-    .replace(/<base\b[^>]*>/gi, '')
-    .replace(/<style\b[\s\S]*?<\/style>/gi, '')
-    // Prevent breakout from our wrapper.
-    .replace(/<\/(?:head|body|html)>/gi, '')
-    // Strip event handlers.
-    .replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    // Neutralize javascript: schemes.
-    .replace(/\s(src|href|background|poster|action|formaction|data)\s*=\s*(?:"javascript:[^"]*"|'javascript:[^']*'|javascript:[^\s>]+)/gi, ' $1="about:blank"')
-    // External http(s) and protocol-relative URLs -> about:blank. data: is preserved.
-    .replace(/\s(src|href|background|poster|action|formaction)\s*=\s*(?:"(?:https?:)?\/\/[^"]]*"]"|'(?:https?:)?\/\/[^']*'|(?:https?:)?\/\/[^\s>]+)/gi, ' $1="about:blank"')
-    // srcset can contain multiple external URLs.
-    .replace(/\ssrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' srcset=""')
-    // CSS url() pointing at external resources.
-    .replace(/url\(\s*['"]?(?:https?:)?\/\/[^)'"]+['"]?\s*\)/gi, 'url(about:blank)')
-    // @import of external stylesheets.
-    .replace(/@import\s+(?:url\()?['"]?(?:https?:)?\/\/[^)'";]+['"]?\)?/gi, '');
+  // Drop elements that can load resources or execute code.
+  for (const tag of ['script', 'iframe', 'object', 'embed', 'form', 'link', 'meta', 'base', 'style']) {
+    s = stripTags(s, tag);
+  }
+  s = s.replace(/<\/script>/gi, '');
+
+  // Prevent breakout from our wrapper.
+  s = s.replace(/<\/(?:head|body|html)>/gi, '');
+
+  // Strip event handlers.
+  s = s.replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+
+  // Neutralize external and dangerous URLs in common attributes. Preserve data: images.
+  s = s.replace(/\s(src|href|background|poster|action|formaction)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/gi, (m, attr, _q, dquoted, squoted, bare) => {
+    const value = dquoted ?? squoted ?? bare ?? '';
+    if (isExternalUrl(value)) return ' ' + attr + '="about:blank"';
+    return m;
+  });
+
+  // srcset can contain multiple external URLs; drop it entirely.
+  s = s.replace(/\ssrcset\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' srcset=""');
+
+  // CSS url() and @import pointing at external resources.
+  s = s.replace(/url\(\s*['"]?(?:https?:)?\/\/[^)'"]+['"]?\s*\)/gi, 'url(about:blank)');
+  s = s.replace(/@import\s+(?:url\()?['"]?(?:https?:)?\/\/[^)'";]+['"]?\)?/gi, '');
 
   const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><base href="about:blank"></head><body>${s}</body></html>`;
