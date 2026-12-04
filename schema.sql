@@ -1,12 +1,16 @@
 CREATE TABLE IF NOT EXISTS addresses (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   local TEXT UNIQUE NOT NULL,
+  full_address TEXT UNIQUE NOT NULL,
+  password TEXT NOT NULL,
+  token TEXT,
   created_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   address_id INTEGER NOT NULL,
+  external_id TEXT UNIQUE,
   from_addr TEXT,
   from_name TEXT,
   subject TEXT,
@@ -30,3 +34,4 @@ CREATE TABLE IF NOT EXISTS login_attempts (
 
 CREATE INDEX IF NOT EXISTS idx_messages_address ON messages(address_id);
 CREATE INDEX IF NOT EXISTS idx_messages_received ON messages(received_at);
+CREATE INDEX IF NOT EXISTS idx_messages_external ON messages(external_id);
