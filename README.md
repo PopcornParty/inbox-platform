@@ -15,14 +15,24 @@ Built for Cloudflare Workers + D1 + Email Routing. Free tier compatible.
 - Search, mark read/unread, delete messages and addresses
 - Secure password-protected dashboard (sessions in D1)
 - Dark charcoal interface with red accents
-- Responsive design
+- Responsive design (including mobile)
 - Works while the site is closed (emails stored server-side)
+
+## Security improvements (this version)
+
+- **XSS protection**: All untrusted content (sender names, subjects, addresses, bodies) is inserted via `textContent` or properly escaped. HTML emails are rendered only inside a sandboxed iframe (`sandbox=""`, no scripts).
+- **Login rate limiting**: 5 failed attempts per IP locks the account for 15 minutes (stored in D1).
+- **Session security**: Longer random tokens, expiry enforced, expired sessions cleaned up.
+- **Unread/read controls**: Viewing a message marks it read; explicit toggle available.
+- **Safe deletion**: Deleting an address explicitly deletes its messages first.
+- **API validation**: Integer ID checks, length limits, proper error responses.
+- Single-user model (one password protects all addresses under your control).
 
 ## Project Structure
 
 - `src/index.js` — Worker with `email()` handler + full API
 - `public/index.html` — Frontend SPA
-- `schema.sql` — D1 tables (addresses, messages, sessions)
+- `schema.sql` — D1 tables (addresses, messages, sessions, login_attempts)
 - `wrangler.toml` — Configuration
 - `package.json` — Dependencies (postal-mime)
 
@@ -47,10 +57,11 @@ Built for Cloudflare Workers + D1 + Email Routing. Free tier compatible.
    ```
    Copy the `database_id` into `wrangler.toml` (replace `REPLACE_WITH_YOUR_D1_DATABASE_ID`).
 
-4. **Apply schema:**
+4. **Apply schema** (includes the new `login_attempts` table):
    ```bash
    npx wrangler d1 execute inbox-db --file=schema.sql
    ```
+   If you already have a database, re-run this to add the new table.
 
 5. **Set secrets and vars:**
    - Edit `wrangler.toml` and set `DOMAIN = "yourdomain.com"`
@@ -95,12 +106,14 @@ Built for Cloudflare Workers + D1 + Email Routing. Free tier compatible.
 - Sending email is not included (receive-only). Use a separate provider if needed.
 - Requires your own domain on Cloudflare DNS
 
-## Security
+## Security notes
 
 - Password-protected (set via Wrangler secret)
 - Sessions stored in D1 with 7-day expiry
-- HTML emails rendered in sandboxed iframe
+- HTML emails rendered in a strict sandboxed iframe
+- Login brute-force protection by IP
 - All data stays in your Cloudflare account
+- This is a single-user system. Anyone with the password can access all addresses.
 
 ## Testing (after you deploy)
 
@@ -109,7 +122,9 @@ Built for Cloudflare Workers + D1 + Email Routing. Free tier compatible.
 3. Confirm it appears in the inbox
 4. Close browser, reopen, confirm data persists
 5. Test delete address and message
+6. Test mark unread / mark read
+7. Confirm HTML emails render safely (no script execution)
 
-**Note:** Actual email receiving and live testing require your Cloudflare account + domain. The code is complete and ready to deploy.
+**Note:** Actual email receiving and live testing require your Cloudflare account + domain. The code is complete and ready to deploy. No live email tests were performed in this audit.
 
 Enjoy your permanent INBOX.
