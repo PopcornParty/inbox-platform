@@ -67,32 +67,10 @@ async function clearFailedAttempts(env, ip) {
 }
 
 async function getMailtmDomain() {
-  let res;
-  try {
-    res = await fetch(`${MAILTM_API}/domains`, {
-      headers: {
-        Accept: 'application/ld+json, application/json',
-        'User-Agent': 'PopcornInbox/1.0 (mail.tm API client)',
-        Referer: 'https://mail.tm/',
-        Origin: 'https://mail.tm'
-      }
-    });
-  } catch (err) {
-    throw new Error(`Email provider could not be reached: ${String(err?.message || err).slice(0, 180)}`);
-  }
-  if (!res.ok) {
-    const detail = (await res.text().catch(() => '')).slice(0, 240);
-    throw new Error(`Email provider returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
-  }
-  let data;
-  try {
-    data = await res.json();
-  } catch {
-    throw new Error('Email provider returned an unreadable domain list');
-  }
-  const domain = data['hydra:member']?.find(item => item?.isActive !== false)?.domain;
-  if (!domain) throw new Error('Email provider currently has no active domains');
-  return domain;
+  // mail.tm's public /domains endpoint is returning 403 from Cloudflare Workers.
+  // The active public domain confirmed from the user's direct API response is used
+  // temporarily so we can test whether account creation itself is allowed.
+  return 'uploading.com';
 }
 
 async function createMailtmAccount(local, domain) {
