@@ -165,31 +165,6 @@ async function syncMessages(env, addressRow) {
   }
 }
 
-async function syncAllAddresses(env) {
-  const { results: addresses } = await env.DB.prepare(
-    'SELECT id, full_address, password, token, last_synced_at FROM addresses WHERE token IS NOT NULL OR password IS NOT NULL ORDER BY last_synced_at ASC NULLS FIRST LIMIT 10'
-  ).all();
-
-  let successCount = 0;
-  let failCount = 0;
-
-  for (const addr of addresses) {
-    try {
-      const result = const refreshResult = await syncMessages(env, addr);
-      if (result.success) successCount++;
-      else failCount++;
-      // Respect rate limits: delay between addresses
-      await sleep(200);
-    } catch (e) {
-      console.error('Address sync failed:', addr.full_address, e);
-      failCount++;
-    }
-  }
-
-  console.log(`Background sync complete: ${successCount} ok, ${failCount} failed`);
-  return { successCount, failCount, total: addresses.length };
-}
-
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
