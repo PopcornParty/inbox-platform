@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>INBOX</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #121212;
+      --surface: #1e1e1e;
+      --surface-hover: #2a2a2a;
+      --border: #333;
+      --text: #f5f5f5;
+      --text-muted: #a0a0a0;
+      --accent: #e53935;
+      --accent-hover: #c62828;
+      --success: #4caf50;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Inter', system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.5;
+    }
+    .container { max-width: 1200px; margin: 0 auto; padding: 20px; }
+    header {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 16px 0; border-bottom: 1px solid var(--border); margin-bottom: 24px;
+    }
+    h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.5px; }
+    h1 span { color: var(--accent); }
+    button, .btn {
+      background: var(--accent); color: white; border: none; padding: 10px 18px;
+      border-radius: 8px; font-weight: 500; cursor: pointer; transition: background 0.2s;
+    }
+    button:hover, .btn:hover { background: var(--accent-hover); }
+    button.secondary { background: transparent; border: 1px solid var(--border); color: var(--text); }
+    button.secondary:hover { background: var(--surface-hover); }
+    input, select {
+      background: var(--surface); border: 1px solid var(--border); color: var(--text);
+      padding: 10px 14px; border-radius: 8px; font-size: 1rem; width: 100%;
+    }
+    input:focus { outline: none; border-color: var(--accent); }
+    .login-box {
+      max-width: 400px; margin: 80px auto; background: var(--surface);
+      padding: 40px; border-radius: 16px; box-shadow: 0 8px 32px rgba(0,0,0,0.4);
+    }
+    .login-box h2 { margin-bottom: 24px; text-align: center; }
+    .grid { display: grid; gap: 16px; }
+    .addresses { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 20px; transition: transform 0.2s, border-color 0.2s; cursor: pointer;
+    }
+    .card:hover { transform: translateY(-2px); border-color: var(--accent); }
+    .card h3 { font-size: 1.1rem; margin-bottom: 8px; }
+    .card .email { color: var(--accent); font-weight: 600; word-break: break-all; }
+    .inbox-list { display: flex; flex-direction: column; gap: 8px; }
+    .message-item {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 18px; display: flex; justify-content: space-between; align-items: center;
+      cursor: pointer; transition: background 0.2s;
+    }
+    .message-item:hover { background: var(--surface-hover); }
+    .message-item.unread { border-left: 4px solid var(--accent); }
+    .message-item .preview { color: var(--text-muted); font-size: 0.9rem; }
+    .modal {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: flex;
+      align-items: center; justify-content: center; z-index: 100; padding: 20px;
+    }
+    .modal-content {
+      background: var(--surface); border-radius: 16px; max-width: 800px; width: 100%;
+      max-height: 90vh; overflow: auto; padding: 24px;
+    }
+    .hidden { display: none !important; }
+    .toolbar { display: flex; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
+    .search { flex: 1; min-width: 200px; }
+    .empty { text-align: center; color: var(--text-muted); padding: 40px; }
+    .badge { background: var(--accent); color: white; border-radius: 12px; padding: 2px 8px; font-size: 0.75rem; }
+    @media (max-width: 600px) {
+      .addresses { grid-template-columns: 1fr; }
+      header { flex-direction: column; gap: 12px; align-items: flex-start; }
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="login-view" class="login-box">
+      <h2>INBOX</h2>
+      <form id="login-form" class="grid">
+        <input type="password" id="password" placeholder="Password" required>
+        <button type="submit">Sign in</button>
+      </form>
+      <p id="login-error" style="color:var(--accent); margin-top:12px; text-align:center;" class="hidden"></p>
+    </div>
+
+    <div id="main-view" class="hidden">
+      <header>
+        <h1>IN<span>BOX</span></h1>
+        <div>
+          <button id="logout-btn" class="secondary">Logout</button>
+        </div>
+      </header>
+
+      <div id="dashboard">
+        <div class="toolbar">
+          <button id="new-random">New Random Address</button>
+          <input type="text" id="custom-local" placeholder="Custom username" style="max-width:200px;">
+          <button id="create-custom">Create</button>
+        </div>
+        <div id="addresses-list" class="addresses"></div>
+        <div id="empty-addresses" class="empty hidden">No addresses yet. Create one to start receiving mail.</div>
+      </div>
+
+      <div id="inbox-view" class="hidden">
+        <div class="toolbar">
+          <button id="back-btn" class="secondary">← Back</button>
+          <h2 id="current-email" style="margin:0;"></h2>
+          <input type="search" id="search-input" class="search" placeholder="Search emails...">
+          <button id="refresh-btn">Refresh</button>
+          <button id="delete-address-btn" class="secondary" style="color:var(--accent);">Delete Address</button>
+        </div>
+        <div id="messages-list" class="inbox-list"></div>
+        <div id="empty-messages" class="empty hidden">No messages yet.</div>
+      </div>
+    </div>
+
+    <div id="message-modal" class="modal hidden">
+      <div class="modal-content">
+        <div style="display:flex; justify-content:space-between; margin-bottom:16px;">
+          <h3 id="modal-subject"></h3>
+          <button id="close-modal" class="secondary">Close</button>
+        </div>
+        <p id="modal-from" style="color:var(--text-muted); margin-bottom:16px;"></p>
+        <div id="modal-body" style="border-top:1px solid var(--border); padding-top:16px;"></div>
+        <div style="margin-top:20px;">
+          <button id="delete-msg-btn" class="secondary" style="color:var(--accent);">Delete Message</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let DOMAIN = 'example.com';
+    let currentAddressId = null;
+    let currentMessageId = null;
+
+    async function init() {
+      try {
+        const config = await fetch('/api/config').then(r => r.json());
+        DOMAIN = config.domain;
+      } catch {}
+      try {
+        await api('/api/addresses');
+        showMain();
+      } catch {
+        showLogin();
+      }
+    }
+
+    async function api(path, options = {}) {
+      const res = await fetch(path, {
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        ...options
+      });
+      if (res.status === 401) {
+        showLogin();
+        throw new Error('Unauthorized');
+      }
+      return res.json();
+    }
+
+    function showLogin() {
+      document.getElementById('login-view').classList.remove('hidden');
+      document.getElementById('main-view').classList.add('hidden');
+    }
+
+    function showMain() {
+      document.getElementById('login-view').classList.add('hidden');
+      document.getElementById('main-view').classList.remove('hidden');
+      loadAddresses();
+    }
+
+    document.getElementById('login-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const password = document.getElementById('password').value;
+      try {
+        const data = await api('/api/login', { method: 'POST', body: JSON.stringify({ password }) });
+        if (data.success) showMain();
+        else document.getElementById('login-error').classList.remove('hidden');
+      } catch {
+        document.getElementById('login-error').textContent = 'Login failed';
+        document.getElementById('login-error').classList.remove('hidden');
+      }
+    };
+
+    document.getElementById('logout-btn').onclick = async () => {
+      await api('/api/logout', { method: 'POST' });
+      showLogin();
+    };
+
+    async function loadAddresses() {
+      const list = await api('/api/addresses');
+      const container = document.getElementById('addresses-list');
+      container.innerHTML = '';
+      const empty = document.getElementById('empty-addresses');
+      if (!list.length) {
+        empty.classList.remove('hidden');
+        return;
+      }
+      empty.classList.add('hidden');
+      list.forEach(addr => {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `
+          <h3>${addr.local}</h3>
+          <div class="email">${addr.local}@${DOMAIN}</div>
+          <div style="font-size:0.85rem; color:var(--text-muted); margin-top:8px;">Created ${new Date(addr.created_at).toLocaleDateString()}</div>
+        `;
+        card.onclick = () => openInbox(addr);
+        container.appendChild(card);
+      });
+    }
+
+    document.getElementById('new-random').onclick = async () => {
+      await api('/api/addresses', { method: 'POST', body: JSON.stringify({ random: true }) });
+      loadAddresses();
+    };
+
+    document.getElementById('create-custom').onclick = async () => {
+      const local = document.getElementById('custom-local').value.trim();
+      if (!local) return;
+      await api('/api/addresses', { method: 'POST', body: JSON.stringify({ local }) });
+      document.getElementById('custom-local').value = '';
+      loadAddresses();
+    };
+
+    function openInbox(addr) {
+      currentAddressId = addr.id;
+      document.getElementById('dashboard').classList.add('hidden');
+      document.getElementById('inbox-view').classList.remove('hidden');
+      document.getElementById('current-email').textContent = `${addr.local}@${DOMAIN}`;
+      loadMessages();
+    }
+
+    document.getElementById('back-btn').onclick = () => {
+      document.getElementById('inbox-view').classList.add('hidden');
+      document.getElementById('dashboard').classList.remove('hidden');
+      currentAddressId = null;
+    };
+
+    async function loadMessages(search = '') {
+      const msgs = await api(`/api/messages/${currentAddressId}?q=${encodeURIComponent(search)}`);
+      const container = document.getElementById('messages-list');
+      container.innerHTML = '';
+      const empty = document.getElementById('empty-messages');
+      if (!msgs.length) {
+        empty.classList.remove('hidden');
+        return;
+      }
+      empty.classList.add('hidden');
+      msgs.forEach(m => {
+        const item = document.createElement('div');
+        item.className = 'message-item' + (m.is_read ? '' : ' unread');
+        item.innerHTML = `
+          <div>
+            <div style="font-weight:500;">${m.from_name || m.from_addr}</div>
+            <div>${m.subject}</div>
+            <div class="preview">${new Date(m.received_at).toLocaleString()}</div>
+          </div>
+          ${m.is_read ? '' : '<span class="badge">New</span>'}
+        `;
+        item.onclick = () => viewMessage(m.id);
+        container.appendChild(item);
+      });
+    }
+
+    document.getElementById('search-input').oninput = (e) => loadMessages(e.target.value);
+    document.getElementById('refresh-btn').onclick = () => loadMessages(document.getElementById('search-input').value);
+
+    document.getElementById('delete-address-btn').onclick = async () => {
+      if (!confirm('Delete this address and all its messages?')) return;
+      await api(`/api/addresses/${currentAddressId}`, { method: 'DELETE' });
+      document.getElementById('back-btn').click();
+      loadAddresses();
+    };
+
+    async function viewMessage(id) {
+      currentMessageId = id;
+      const msg = await api(`/api/message/${id}`);
+      document.getElementById('modal-subject').textContent = msg.subject;
+      document.getElementById('modal-from').textContent = `From: ${msg.from_name || ''} <${msg.from_addr}>`;
+      const body = document.getElementById('modal-body');
+      if (msg.html_body) {
+        const safeHtml = msg.html_body.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        body.innerHTML = `<iframe sandbox="allow-same-origin" style="width:100%; min-height:400px; border:none;" srcdoc="${safeHtml}"></iframe>`;
+      } else {
+        body.textContent = msg.text_body || '(empty)';
+      }
+      document.getElementById('message-modal').classList.remove('hidden');
+      loadMessages(document.getElementById('search-input').value);
+    }
+
+    document.getElementById('close-modal').onclick = () => {
+      document.getElementById('message-modal').classList.add('hidden');
+    };
+
+    document.getElementById('delete-msg-btn').onclick = async () => {
+      if (!confirm('Delete this message?')) return;
+      await api(`/api/message/${currentMessageId}`, { method: 'DELETE' });
+      document.getElementById('message-modal').classList.add('hidden');
+      loadMessages(document.getElementById('search-input').value);
+    };
+
+    init();
+  </script>
+</body>
+</html>
