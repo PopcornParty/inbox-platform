@@ -128,3 +128,12 @@ Built for Cloudflare Workers + D1 + Email Routing. Free tier compatible.
 **Note:** Actual email receiving and live testing require your Cloudflare account + domain. The code is complete and ready to deploy. No live email tests were performed in this audit.
 
 Enjoy your permanent INBOX.
+
+
+## Recent security fixes
+
+- **Expired lockout reset**: when a 15-minute lockout expires, the failed-attempt count is cleared so the user gets a fresh five attempts (not immediately re-locked).
+- **HTML email isolation**: HTML is rendered in a sandboxed iframe (`sandbox=""`, `referrerpolicy=no-referrer`, restrictive CSP). External images, stylesheets, scripts, and protocol-relative URLs are stripped or neutralized. Text and `data:` images remain readable.
+- **Recipient validation**: only a single well-formed `local@domain` matching the configured domain is accepted. Malformed, multi-address, or wrong-domain recipients are rejected.
+
+Run `npm test` to execute the security unit tests.
