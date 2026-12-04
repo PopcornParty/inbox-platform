@@ -100,41 +100,131 @@ async function createMailtmAccount(local, domain) {
   return { address, password, token: tokenData.token, id: account.id };
 }
 
-async function syncMessages(env, addressRow) {
-  if (!addressRow.token) return;
-  try {
-    const res = await fetch(`${MAILTM_API}/messages`, {
-      headers: { Authorization: `Bearer ${addressRow.token}` }
-    });
-    if (!res.ok) return;
-    const data = await res.json();
-    const msgs = data['hydra:member'] || [];
-    for (const m of msgs) {
-      const exists = await env.DB.prepare('SELECT id FROM messages WHERE external_id = ?').bind(m.id).first();
-      if (exists) continue;
-      // Fetch full message
-      const fullRes = await fetch(`${MAILTM_API}/messages/${m.id}`, {
-        headers: { Authorization: `Bearer ${addressRow.token}` }
+async function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function refreshMailtmToken(addressRow) {
+  const tokenRes = await fetch(`${MAILTM_API}/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ address: addressRow.full_address, password: addressRow.password })
+  });
+  if (!tokenRes.ok) throw new Error(`Token refresh failed: ${tokenRes.status}`);
+  const tokenData = await tokenRes.json();
+  return tokenData.token;
+}
+
+async function syncMessages(env, addressRow, options = {}) {
+  if (!addressRow.token && !addressRow.password) return { success: false, reason: 'no credentials' };
+  let token = addressRow.token;
+  let retries = 0;
+  const maxRetries = 3;
+
+  while (retries < maxRetries) {
+    try {
+      const res = await fetch(`${MAILTM_API}/messages`, {
+        headers: { Authorization: `Bearer ${token}` }
       });
-      if (!fullRes.ok) continue;
-      const full = await fullRes.json();
-      const fromAddr = (full.from?.address || m.from?.address || '').slice(0, 320);
-      const fromName = (full.from?.name || m.from?.name || '').slice(0, 200);
-      const subject = (full.subject || m.subject || '(no subject)').slice(0, 500);
-      const text = (full.text || full.intro || '').slice(0, 100000);
-      const html = (full.html || '').slice(0, 200000);
-      const received = new Date(full.createdAt || m.createdAt || Date.now()).getTime();
-      await env.DB.prepare(
-        `INSERT INTO messages (address_id, external_id, from_addr, from_name, subject, text_body, html_body, received_at, is_read)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
-      ).bind(addressRow.id, m.id, fromAddr, fromName, subject, text, html, received).run();
+
+      if (res.status === 401 && addressRow.password) {
+        // Token expired, refresh once
+        token = await refreshMailtmToken(addressRow);
+        await env.DB.prepare('UPDATE addresses SET token = ? WHERE id = ?').bind(token, addressRow.id).run();
+        addressRow.token = token;
+        retries++;
+        continue;
+      }
+
+      if (res.status === 429) {
+        const retryAfter = parseInt(res.headers.get('Retry-After') || '2', 10);
+        await sleep(Math.min(retryAfter * 1000, 5000));
+        retries++;
+        continue;
+      }
+
+      if (!res.ok) {
+        console.error(`Sync list failed for ${addressRow.full_address}: ${res.status}`);
+        retries++;
+        await sleep(1000 * retries);
+        continue;
+      }
+
+      const data = await res.json();
+      const msgs = data['hydra:member'] || [];
+      let newCount = 0;
+
+      for (const m of msgs) {
+        const exists = await env.DB.prepare('SELECT id FROM messages WHERE external_id = ?').bind(m.id).first();
+        if (exists) continue;
+
+        // Fetch full message with small delay
+        await sleep(120);
+        const fullRes = await fetch(`${MAILTM_API}/messages/${m.id}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (!fullRes.ok) {
+          if (fullRes.status === 429) await sleep(2000);
+          continue;
+        }
+        const full = await fullRes.json();
+        const fromAddr = (full.from?.address || m.from?.address || '').slice(0, 320);
+        const fromName = (full.from?.name || m.from?.name || '').slice(0, 200);
+        const subject = (full.subject || m.subject || '(no subject)').slice(0, 500);
+        const text = (full.text || full.intro || '').slice(0, 100000);
+        const html = (full.html || '').slice(0, 200000);
+        const received = new Date(full.createdAt || m.createdAt || Date.now()).getTime();
+
+        await env.DB.prepare(
+          `INSERT INTO messages (address_id, external_id, from_addr, from_name, subject, text_body, html_body, received_at, is_read)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
+        ).bind(addressRow.id, m.id, fromAddr, fromName, subject, text, html, received).run();
+        newCount++;
+      }
+
+      // Mark successful sync only after messages are stored
+      const now = Date.now();
+      await env.DB.prepare('UPDATE addresses SET last_synced_at = ? WHERE id = ?').bind(now, addressRow.id).run();
+      return { success: true, newCount, syncedAt: now };
+    } catch (err) {
+      console.error('Sync error for', addressRow.full_address, err);
+      retries++;
+      await sleep(1500 * retries);
     }
-  } catch (err) {
-    console.error('Sync error:', err);
   }
+  return { success: false, reason: 'max retries' };
+}
+
+async function syncAllAddresses(env) {
+  const { results: addresses } = await env.DB.prepare(
+    'SELECT id, full_address, password, token, last_synced_at FROM addresses WHERE token IS NOT NULL OR password IS NOT NULL ORDER BY last_synced_at ASC NULLS FIRST LIMIT 50'
+  ).all();
+
+  let successCount = 0;
+  let failCount = 0;
+
+  for (const addr of addresses) {
+    try {
+      const result = await syncMessages(env, addr);
+      if (result.success) successCount++;
+      else failCount++;
+      // Respect rate limits: delay between addresses
+      await sleep(200);
+    } catch (e) {
+      console.error('Address sync failed:', addr.full_address, e);
+      failCount++;
+    }
+  }
+
+  console.log(`Background sync complete: ${successCount} ok, ${failCount} failed`);
+  return { successCount, failCount, total: addresses.length };
 }
 
 export default {
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(syncAllAddresses(env));
+  },
+
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -199,7 +289,7 @@ export default {
 
       if (path === '/api/addresses' && request.method === 'GET') {
         const { results } = await env.DB.prepare(
-          'SELECT id, local, full_address, created_at FROM addresses ORDER BY created_at DESC'
+          'SELECT id, local, full_address, created_at, last_synced_at FROM addresses ORDER BY created_at DESC'
         ).all();
         return json(results);
       }
@@ -264,7 +354,9 @@ export default {
         }
         query += ' ORDER BY received_at DESC LIMIT 100';
         const { results } = await env.DB.prepare(query).bind(...binds).all();
-        return json(results);
+        // Include latest sync time so frontend can show it
+        const addrFresh = await env.DB.prepare('SELECT last_synced_at FROM addresses WHERE id = ?').bind(addressId).first();
+        return json({ messages: results, last_synced_at: addrFresh?.last_synced_at || null });
       }
 
       if (path.startsWith('/api/message/') && request.method === 'GET' && !path.endsWith('/read')) {

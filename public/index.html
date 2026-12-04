@@ -125,6 +125,7 @@
           <h2 id="current-email" style="margin:0; word-break:break-all;"></h2>
           <input type="search" id="search-input" class="search" placeholder="Search emails...">
           <button id="refresh-btn">Refresh</button>
+          <span id="last-sync-display" style="font-size:0.85rem; color:var(--text-muted); margin-left:8px;"></span>
           <button id="delete-address-btn" class="secondary" style="color:var(--accent);">Delete Address</button>
         </div>
         <div id="messages-list" class="inbox-list"></div>
@@ -249,7 +250,13 @@
         emailDiv.textContent = addr.full_address;
         const meta = document.createElement('div');
         meta.style.cssText = 'font-size:0.85rem; color:var(--text-muted); margin-top:8px;';
-        meta.textContent = 'Created ' + new Date(addr.created_at).toLocaleDateString();
+        let metaText = 'Created ' + new Date(addr.created_at).toLocaleDateString();
+        if (addr.last_synced_at) {
+          metaText += ' · Last sync ' + new Date(addr.last_synced_at).toLocaleString();
+        } else {
+          metaText += ' · Not yet synced';
+        }
+        meta.textContent = metaText;
         card.appendChild(h3);
         card.appendChild(emailDiv);
         card.appendChild(meta);
@@ -280,6 +287,10 @@
       document.getElementById('dashboard').classList.add('hidden');
       document.getElementById('inbox-view').classList.remove('hidden');
       document.getElementById('current-email').textContent = addr.full_address;
+      const syncDisplay = document.getElementById('last-sync-display');
+      if (syncDisplay && addr.last_synced_at) {
+        syncDisplay.textContent = 'Last synced: ' + new Date(addr.last_synced_at).toLocaleString();
+      }
       loadMessages();
     }
 
@@ -290,7 +301,15 @@
     };
 
     async function loadMessages(search = '') {
-      const msgs = await api('/api/messages/' + currentAddressId + '?q=' + encodeURIComponent(search));
+      const data = await api('/api/messages/' + currentAddressId + '?q=' + encodeURIComponent(search));
+      const msgs = data.messages || data; // backward compat
+      const lastSync = data.last_synced_at;
+      const syncDisplay = document.getElementById('last-sync-display');
+      if (syncDisplay) {
+        syncDisplay.textContent = lastSync
+          ? 'Last synced: ' + new Date(lastSync).toLocaleString()
+          : 'Not yet synced from provider';
+      }
       const container = document.getElementById('messages-list');
       container.innerHTML = '';
       const empty = document.getElementById('empty-messages');

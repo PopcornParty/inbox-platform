@@ -9,7 +9,7 @@ Premium permanent email platform. Create unlimited email addresses that receive 
 - Create random or custom email addresses instantly on available free domains
 - Each address has its own permanent inbox
 - Receive real emails from any external sender (Gmail, Outlook, etc.)
-- Messages are synced from the provider and stored permanently in D1 (once viewed, they stay forever even after the provider's 7-day window)
+- Messages are automatically synced from the provider into D1 every 5 minutes (background cron) and on manual refresh. Once stored in D1 they remain permanently accessible even after the provider's 7-day retention window.
 - Search, mark read/unread, delete messages and addresses
 - Secure password-protected dashboard (sessions in D1)
 - Dark charcoal interface with red accents
@@ -23,7 +23,7 @@ This version uses the free [mail.tm](https://mail.tm) temporary email service AP
 - Addresses are created on their domains (currently rotating, e.g. euploading.com)
 - Mailboxes themselves remain valid until you delete them
 - Incoming messages are stored by the provider for 7 days
-- Our Worker fetches and stores them in your D1 database on demand (when you view the inbox), so they become permanently accessible in your dashboard
+- Our Worker automatically syncs messages into your D1 database every 5 minutes via a cron trigger (and on manual refresh). Messages are only considered permanently saved after they have been written to D1.
 - No domain purchase or Cloudflare Email Routing setup needed
 
 ## Security improvements
@@ -66,6 +66,7 @@ This version uses the free [mail.tm](https://mail.tm) temporary email service AP
    ```bash
    npx wrangler d1 execute inbox-db --file=schema.sql
    ```
+   (If upgrading an existing database, also run: `ALTER TABLE addresses ADD COLUMN last_synced_at INTEGER;` )
 
 5. **Set the password secret:**
    ```bash
@@ -109,3 +110,8 @@ Full end-to-end receive testing requires sending a real email from an external p
 Run `npm test` for unit tests.
 
 Enjoy your permanent free INBOX.
+
+
+## Background syncing
+
+A Cloudflare Cron Trigger runs every 5 minutes (`*/5 * * * *`) and syncs all addresses. This keeps messages in D1 even if no one visits the site. The UI shows the last successful sync time for each address. Manual refresh still works and forces an immediate sync.

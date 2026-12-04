@@ -12,3 +12,6 @@ not_found_handling = "single-page-application"
 binding = "DB"
 database_name = "inbox-db"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[triggers]
+crons = ["*/5 * * * *"]
