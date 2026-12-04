@@ -13,3 +13,5 @@ binding = "DB"
 database_name = "inbox-db"
 database_id = "7fa79fe4-c136-45ed-8b89-81255114993d"
 
+[triggers]
+crons = ["*/30 * * * *"]
