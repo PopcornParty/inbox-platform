@@ -289,11 +289,10 @@ export default {
         if (!Number.isInteger(addressId) || addressId <= 0) return json({ error: 'Invalid ID' }, 400);
         const addr = await env.DB.prepare('SELECT * FROM addresses WHERE id = ?').bind(addressId).first();
         if (!addr) return json({ error: 'Not found' }, 404);
-        // Never contact GrabMail just by opening an inbox or typing in search.
-        // Manual refresh is limited to one provider check per address every 30 minutes.
+        // Only the user's manual Refresh action contacts GrabMail.
+        // No automatic polling and no cooldown on manual refreshes.
         const forceRefresh = url.searchParams.get('refresh') === '1';
-        const refreshAllowed = !addr.last_synced_at || Date.now() - addr.last_synced_at >= 30 * 60 * 1000;
-        if (forceRefresh && refreshAllowed) {
+        if (forceRefresh) {
           await syncMessages(env, addr);
         }
         const search = (url.searchParams.get('q') || '').slice(0, 200);
