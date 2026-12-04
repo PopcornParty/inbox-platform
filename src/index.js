@@ -1,8 +1,8 @@
-import PostalMime from 'postal-mime';
-import { evaluateLockout, parseRecipient, isolateEmailHtml, MAX_LOGIN_ATTEMPTS, LOCKOUT_MS } from './utils.js';
+import { evaluateLockout, isolateEmailHtml, MAX_LOGIN_ATTEMPTS, LOCKOUT_MS } from './utils.js';
 
 const COOKIE_NAME = 'inbox_session';
 const SESSION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const MAILTM_API = 'https://api.mail.tm';
 
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -66,38 +66,75 @@ async function clearFailedAttempts(env, ip) {
   await env.DB.prepare('DELETE FROM login_attempts WHERE ip = ?').bind(ip).run();
 }
 
-export default {
-  async email(message, env, ctx) {
-    try {
-      const domain = (env.DOMAIN || '').toLowerCase();
-      const local = parseRecipient(message.to, domain);
-      if (!local) return;
+async function getMailtmDomain() {
+  const res = await fetch(`${MAILTM_API}/domains`);
+  if (!res.ok) throw new Error('Failed to fetch domains');
+  const data = await res.json();
+  const domain = data['hydra:member']?.[0]?.domain;
+  if (!domain) throw new Error('No domains available');
+  return domain;
+}
 
-      let addr = await env.DB.prepare('SELECT id FROM addresses WHERE local = ?').bind(local).first();
-      if (!addr) {
-        const result = await env.DB.prepare(
-          'INSERT INTO addresses (local, created_at) VALUES (?, ?) RETURNING id'
-        ).bind(local, Date.now()).first();
-        addr = result;
-      }
+async function createMailtmAccount(local, domain) {
+  const address = `${local}@${domain}`;
+  const password = crypto.randomUUID() + crypto.randomUUID();
+  const createRes = await fetch(`${MAILTM_API}/accounts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ address, password })
+  });
+  if (!createRes.ok) {
+    const err = await createRes.text();
+    throw new Error(`Create account failed: ${createRes.status} ${err}`);
+  }
+  const account = await createRes.json();
 
-      const parsed = await PostalMime.parse(message.raw);
+  const tokenRes = await fetch(`${MAILTM_API}/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ address, password })
+  });
+  if (!tokenRes.ok) throw new Error('Failed to get token');
+  const tokenData = await tokenRes.json();
 
-      const fromAddr = (parsed.from?.address || message.from || '').slice(0, 320);
-      const fromName = (parsed.from?.name || '').slice(0, 200);
-      const subject = (parsed.subject || '(no subject)').slice(0, 500);
-      const text = (parsed.text || '').slice(0, 100000);
-      const html = (parsed.html || '').slice(0, 200000);
+  return { address, password, token: tokenData.token, id: account.id };
+}
 
+async function syncMessages(env, addressRow) {
+  if (!addressRow.token) return;
+  try {
+    const res = await fetch(`${MAILTM_API}/messages`, {
+      headers: { Authorization: `Bearer ${addressRow.token}` }
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const msgs = data['hydra:member'] || [];
+    for (const m of msgs) {
+      const exists = await env.DB.prepare('SELECT id FROM messages WHERE external_id = ?').bind(m.id).first();
+      if (exists) continue;
+      // Fetch full message
+      const fullRes = await fetch(`${MAILTM_API}/messages/${m.id}`, {
+        headers: { Authorization: `Bearer ${addressRow.token}` }
+      });
+      if (!fullRes.ok) continue;
+      const full = await fullRes.json();
+      const fromAddr = (full.from?.address || m.from?.address || '').slice(0, 320);
+      const fromName = (full.from?.name || m.from?.name || '').slice(0, 200);
+      const subject = (full.subject || m.subject || '(no subject)').slice(0, 500);
+      const text = (full.text || full.intro || '').slice(0, 100000);
+      const html = (full.html || '').slice(0, 200000);
+      const received = new Date(full.createdAt || m.createdAt || Date.now()).getTime();
       await env.DB.prepare(
-        `INSERT INTO messages (address_id, from_addr, from_name, subject, text_body, html_body, received_at, is_read)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
-      ).bind(addr.id, fromAddr, fromName, subject, text, html, Date.now()).run();
-    } catch (err) {
-      console.error('Email processing error:', err);
+        `INSERT INTO messages (address_id, external_id, from_addr, from_name, subject, text_body, html_body, received_at, is_read)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
+      ).bind(addressRow.id, m.id, fromAddr, fromName, subject, text, html, received).run();
     }
-  },
+  } catch (err) {
+    console.error('Sync error:', err);
+  }
+}
 
+export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -108,7 +145,8 @@ export default {
 
     try {
       if (path === '/api/config' && request.method === 'GET') {
-        return json({ domain: env.DOMAIN || 'example.com' });
+        // No longer needs domain config; frontend uses full addresses
+        return json({ provider: 'mail.tm' });
       }
 
       if (path === '/api/login' && request.method === 'POST') {
@@ -161,7 +199,7 @@ export default {
 
       if (path === '/api/addresses' && request.method === 'GET') {
         const { results } = await env.DB.prepare(
-          'SELECT id, local, created_at FROM addresses ORDER BY created_at DESC'
+          'SELECT id, local, full_address, created_at FROM addresses ORDER BY created_at DESC'
         ).all();
         return json(results);
       }
@@ -170,26 +208,40 @@ export default {
         const body = await request.json().catch(() => ({}));
         let local = '';
         if (body.random === true) {
-          local = crypto.randomUUID().slice(0, 8);
+          local = 'inbox' + crypto.randomUUID().slice(0, 10);
         } else if (typeof body.local === 'string') {
           local = body.local.toLowerCase().trim().replace(/[^a-z0-9._-]/g, '');
         }
         if (!local || local.length < 1 || local.length > 64) {
           return json({ error: 'Invalid username' }, 400);
         }
+
         try {
+          const domain = await getMailtmDomain();
+          const created = await createMailtmAccount(local, domain);
           const result = await env.DB.prepare(
-            'INSERT INTO addresses (local, created_at) VALUES (?, ?) RETURNING id, local, created_at'
-          ).bind(local, Date.now()).first();
+            'INSERT INTO addresses (local, full_address, password, token, account_external_id, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id, local, full_address, created_at'
+          ).bind(local, created.address, created.password, created.token, created.id, Date.now()).first();
           return json(result);
         } catch (e) {
-          return json({ error: 'Address already exists' }, 409);
+          console.error(e);
+          return json({ error: e.message || 'Failed to create address' }, 500);
         }
       }
 
       if (path.startsWith('/api/addresses/') && request.method === 'DELETE') {
         const id = parseInt(path.split('/')[3], 10);
         if (!Number.isInteger(id) || id <= 0) return json({ error: 'Invalid ID' }, 400);
+        // Optionally delete on mail.tm too
+        const addr = await env.DB.prepare('SELECT token, account_external_id FROM addresses WHERE id = ?').bind(id).first();
+        if (addr?.token && addr.account_external_id) {
+          try {
+            await fetch(`${MAILTM_API}/accounts/${addr.account_external_id}`, {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${addr.token}` }
+            });
+          } catch {}
+        }
         await env.DB.prepare('DELETE FROM messages WHERE address_id = ?').bind(id).run();
         await env.DB.prepare('DELETE FROM addresses WHERE id = ?').bind(id).run();
         return json({ success: true });
@@ -198,6 +250,10 @@ export default {
       if (path.startsWith('/api/messages/') && request.method === 'GET') {
         const addressId = parseInt(path.split('/')[3], 10);
         if (!Number.isInteger(addressId) || addressId <= 0) return json({ error: 'Invalid ID' }, 400);
+        const addr = await env.DB.prepare('SELECT * FROM addresses WHERE id = ?').bind(addressId).first();
+        if (!addr) return json({ error: 'Not found' }, 404);
+        // Sync new messages from provider
+        await syncMessages(env, addr);
         const search = (url.searchParams.get('q') || '').slice(0, 200);
         let query = 'SELECT id, from_addr, from_name, subject, received_at, is_read FROM messages WHERE address_id = ?';
         const binds = [addressId];
