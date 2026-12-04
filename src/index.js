@@ -67,11 +67,26 @@ async function clearFailedAttempts(env, ip) {
 }
 
 async function getMailtmDomain() {
-  const res = await fetch(`${MAILTM_API}/domains`);
-  if (!res.ok) throw new Error('Failed to fetch domains');
-  const data = await res.json();
-  const domain = data['hydra:member']?.[0]?.domain;
-  if (!domain) throw new Error('No domains available');
+  let res;
+  try {
+    res = await fetch(`${MAILTM_API}/domains`, {
+      headers: { Accept: 'application/ld+json, application/json' }
+    });
+  } catch (err) {
+    throw new Error(`Email provider could not be reached: ${String(err?.message || err).slice(0, 180)}`);
+  }
+  if (!res.ok) {
+    const detail = (await res.text().catch(() => '')).slice(0, 240);
+    throw new Error(`Email provider returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
+  }
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error('Email provider returned an unreadable domain list');
+  }
+  const domain = data['hydra:member']?.find(item => item?.isActive !== false)?.domain;
+  if (!domain) throw new Error('Email provider currently has no active domains');
   return domain;
 }
 
